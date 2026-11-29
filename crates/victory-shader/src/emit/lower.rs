@@ -92,11 +92,20 @@ enum Stop {
 
 #[cfg(test)]
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
-    lower_with_exits(parts, false, false, false, None)
+    lower_with_exits(parts, false, false, false, None, false)
 }
 
-pub(super) fn lower_with_exits(parts: &Parts, exits: bool, pages: bool, ray_probe: bool, loop_cap: Option<u32>) -> Result<Lowered, ShaderError> {
-    lower_mode(parts, counted_in_threads(parts), exits, pages, ray_probe, loop_cap)
+/// `early_depth`: the program tests depth before it runs where the console's
+/// own control asks for it, whatever `VICTORY_EARLY_DEPTH` says.
+pub(super) fn lower_with_exits(
+    parts: &Parts,
+    exits: bool,
+    pages: bool,
+    ray_probe: bool,
+    loop_cap: Option<u32>,
+    early_depth: bool,
+) -> Result<Lowered, ShaderError> {
+    lower_mode(parts, counted_in_threads(parts), exits, pages, ray_probe, loop_cap, early_depth)
 }
 
 /// Whether the title dispatches the program by a count of threads whose last
@@ -121,16 +130,27 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// bc3cd4b0, which does so for two of the programs by their digests).
 #[cfg(test)]
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
-    lower_mode(parts, counted, false, false, false, None)
+    lower_mode(parts, counted, false, false, false, None, false)
 }
 
-fn lower_mode(parts: &Parts, counted: bool, exits: bool, pages: bool, ray_probe: bool, loop_cap: Option<u32>) -> Result<Lowered, ShaderError> {
+fn lower_mode(
+    parts: &Parts,
+    counted: bool,
+    exits: bool,
+    pages: bool,
+    ray_probe: bool,
+    loop_cap: Option<u32>,
+    early: bool,
+) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
         let mut lower = Lower::new(parts, &bad);
         lower.write_pages = pages;
         lower.ray_probe = ray_probe;
         lower.loop_cap = loop_cap;
+        if early && early_depth(&parts.native.io, &parts.outputs) {
+            lower.s.flags |= flags::EARLY_DEPTH;
+        }
         match lower.run(counted, exits) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
