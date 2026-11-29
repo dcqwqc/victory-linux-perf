@@ -747,6 +747,13 @@ fn widen(
     }
 }
 
+/// The Series X cell-window prepass (its program's BLAKE3): it must test
+/// depth before it runs, as its console control asks, or the pane shows
+/// across the character's hair from inside the cell. From VIctory-xmem PR #13
+/// (OliWoly), after VI-BR-PORT ed21d00d; for this program alone, whatever
+/// `VICTORY_EARLY_DEPTH` says.
+const CELL_WINDOW_PREPASS: &str = "d16aa6328e7f5025ea1252a86a511e4d8dc2a674a8c77aa0db7d8f4c66b51cb9";
+
 /// The translated program, and the wave size it requires of the host.
 fn emit_program(
     c: &Container,
@@ -840,6 +847,7 @@ fn emit_program(
         write_pages::applies_to(c.bytes),
         ray_probe::applies_to(c.bytes),
         loop_cap::cap_for(c.bytes),
+        blake3::hash(c.bytes).to_hex().as_str() == CELL_WINDOW_PREPASS,
     )?;
     let wave_size = l.wave_size;
     let shader = HostShader {
