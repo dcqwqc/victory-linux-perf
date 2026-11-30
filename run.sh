@@ -98,6 +98,10 @@ if [ ! -f /proc/self/fd/1 ]; then
   ln -sfn "$log" "$state/run/last.log"
   exec > >(tee "$log") 2>&1
 fi
+if [ "$mode" = play ] && [ "${VICTORY_PROMPTS:-auto}" != xbox ]; then
+  export VICTORY_PROMPTS="${VICTORY_PROMPTS:-auto}"
+  python3 -I "$root/tools/prompt_glyph_movies.py" --game "$GAME" --dest "$(dirname "$exe")" || echo "Prompt build failed; Xbox fallback remains available"
+fi
 echo "Runtime: ${PROTON_DIR:-$WINE_BIN} | Binary: $exe"
 cd "$root"
 case "$mode" in

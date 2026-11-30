@@ -1645,6 +1645,12 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
+/// XInput reports a controller connection, but not its original brand.
+#[cfg(windows)]
+pub(super) fn prompt_pad_connected() -> bool {
+    host::prompt_pad_connected()
+}
+
 /// Host input: XInput pads, the keyboard while our process has focus.
 #[cfg(windows)]
 mod host {
@@ -1669,6 +1675,14 @@ mod host {
     };
 
     use super::*;
+
+    pub(super) fn prompt_pad_connected() -> bool {
+        (0..PADS).any(|slot| {
+            let mut state = XINPUT_STATE::default();
+            // SAFETY: a valid writable XInput state; slot is in range.
+            unsafe { XInputGetState(slot as u32, &mut state) == 0 }
+        })
+    }
 
     /// Asking XInput about an empty slot is slow; look again this often.
     const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
