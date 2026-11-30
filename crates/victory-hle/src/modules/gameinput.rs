@@ -130,6 +130,14 @@ pub(crate) fn cursor_locked() -> bool {
     CURSOR_LOCKED.load(Ordering::Relaxed)
 }
 
+#[cfg(windows)]
+static CLIP_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+pub(crate) fn take_clip_pending() -> bool {
+    CLIP_PENDING.swap(false, Ordering::AcqRel)
+}
+
 /// Parses an opt-in boolean environment variable (`1`, `true`, `yes`, `on`,
 /// ignoring surrounding whitespace and ASCII case).
 fn parse_env_flag(value: &str) -> bool {
@@ -1958,6 +1966,7 @@ mod host {
             }
             self.mouse_locked = locked;
             CURSOR_LOCKED.store(locked, Ordering::Release);
+            CLIP_PENDING.store(locked, Ordering::Release);
             // Keep the cursor inside the client area while locked. Under
             // Wine on Wayland (XWayland) a cursor warp is only honoured
             // reliably while the pointer is confined; without it the cursor
