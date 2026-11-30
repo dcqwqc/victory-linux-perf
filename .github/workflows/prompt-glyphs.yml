@@ -12,6 +12,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m unittest discover -s tests -p 'test_*prompt_glyphs.py'
+      - run: python -m unittest discover -s tests -p 'test_*prompt_glyph*.py'
       - run: python -I tools/ps_prompt_glyphs.py --selftest
       - run: python -I tools/pc_prompt_glyphs.py --selftest
+      - run: |
+          printf '#[path = "%s/crates/victory-hle/src/modules/glyphs.rs"] mod glyphs;\n' "$PWD" > /tmp/glyph-tests.rs
+          rustc --edition 2024 --test /tmp/glyph-tests.rs -o /tmp/glyph-tests
+          /tmp/glyph-tests

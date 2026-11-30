@@ -741,6 +741,9 @@ def build_over(base, build_sprite=build_sprite, movie=None):
         if code in (32, 39) and not placed:
             out.extend(tag(32, movie.shapes[key][1]) for key in movie.order)
             placed = True
+        # Reclaim only all-zero padding metadata; preserve real metadata.
+        if code == 77 and not any(body):
+            continue
         if code == 32:
             continue
         if code == 39:

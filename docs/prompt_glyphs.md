@@ -9,8 +9,10 @@ Set VICTORY_PROMPTS=auto, pc, ps or xbox before launching. The standard Linux
 run script defaults to auto. The executable itself defaults to xbox unless
 explicitly configured. Auto selects PC when XInput has no connected pad, Xbox
 for a connected pad, or PlayStation for a connected pad with
-VICTORY_PROMPT_PAD=ps. XInput does not expose the real controller manufacturer.
-Use ps explicitly when detection is unavailable. The library is cached, so
+VICTORY_PROMPT_PAD=ps. On Linux the launcher sets this hint automatically when
+exactly one joystick reports Sony vendor ID 054c. XInput does not expose the
+real controller manufacturer; ambiguous or translated devices need a manual
+ps override. The library is cached, so
 changing devices or layout requires restarting the game. Missing or invalid
 movies, unknown modes and unmatched archive reads leave the original intact.
 
@@ -31,7 +33,7 @@ This is experimental and tied to the supported archive layout.
 
 ## Tests
 
-    python3 -m unittest discover -s tests -p 'test_*prompt_glyphs.py'
+    python3 -m unittest discover -s tests -p 'test_*prompt_glyph*.py'
     cargo test -p victory-hle glyphs::tests
     cargo xtask policy
 

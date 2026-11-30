@@ -100,6 +100,9 @@ if [ ! -f /proc/self/fd/1 ]; then
 fi
 if [ "$mode" = play ] && [ "${VICTORY_PROMPTS:-auto}" != xbox ]; then
   export VICTORY_PROMPTS="${VICTORY_PROMPTS:-auto}"
+  if [ -z "${VICTORY_PROMPT_PAD:-}" ]; then
+    export VICTORY_PROMPT_PAD="$(python3 -I "$root/tools/prompt_glyph_movies.py" --detect-pad)"
+  fi
   python3 -I "$root/tools/prompt_glyph_movies.py" --game "$GAME" --dest "$(dirname "$exe")" || echo "Prompt build failed; Xbox fallback remains available"
 fi
 echo "Runtime: ${PROTON_DIR:-$WINE_BIN} | Binary: $exe"

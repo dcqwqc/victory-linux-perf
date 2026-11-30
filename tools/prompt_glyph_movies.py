@@ -13,6 +13,7 @@ They are deliberately not committed. The source data.rpf is opened read-only.
     python -I tools/prompt_glyph_movies.py --game /path/to/game --dest target/.../release
 """
 import argparse
+import glob
 import hashlib
 import json
 import os
@@ -36,21 +37,16 @@ def default_dest(repo=REPO):
     return os.path.join(repo, "target", "x86_64-pc-windows-msvc", "release")
 
 
-def search_dirs(repo=REPO):
-    """The runtime checks beside victory.exe, its parent folders, then the working directory."""
-    found = []
-    for build in ("release", "diag"):
-        at = os.path.join(repo, "target", "x86_64-pc-windows-msvc", build)
-        for _ in range(7):
-            if at not in found:
-                found.append(at)
-            parent = os.path.dirname(at)
-            if parent == at:
-                break
-            at = parent
-    if repo not in found:
-        found.append(repo)
-    return found
+def detect_pad_hint(pattern="/sys/class/input/js*/device/id/vendor"):
+    """Identify a single Sony joystick, not a mixed or ambiguous device set."""
+    paths = glob.glob(pattern)
+    if len(paths) != 1:
+        return ""
+    try:
+        with open(paths[0], encoding="ascii") as f:
+            return "ps" if f.read().strip().lower() == "054c" else ""
+    except (OSError, UnicodeError):
+        return ""
 
 
 def sha256_file(path):
@@ -83,11 +79,11 @@ def file_digest(h, path):
 
 
 def inputs_digest(which, archive, pictures, style):
-    h = hashlib.sha256((which + "|" + style + "\n").encode("utf-8"))
+    h = hashlib.sha256((which + "|" + (style if which == "keyboard" else "") + "\n").encode("utf-8"))
     for name in ("pc_prompt_glyphs.py", "ps_prompt_glyphs.py", "prompt_glyph_movies.py"):
         with open(os.path.join(TOOLS, name), "rb") as f:
             h.update(hashlib.sha256(f.read()).digest())
-    file_digest(h, archive)
+    h.update(hashlib.sha256(ps.read_archive_movie(archive)).digest())
     if which == "keyboard" and pictures:
         h.update(b"pictures\n")
         for name in sorted(os.listdir(pictures)):
@@ -130,10 +126,12 @@ def remove_ours(path):
 def valid_movie(data):
     if len(data) != MOVIE_SIZE:
         raise ValueError("movie is %d bytes, not %d" % (len(data), MOVIE_SIZE))
-    if not (data.startswith(b"GFX") or data.startswith(b"FWS")):
-        raise ValueError("movie has no GFX/FWS signature")
+    if not data.startswith(b"GFX*"):
+        raise ValueError("movie has no GFX version 42 signature")
     if int.from_bytes(data[4:8], "little") != MOVIE_SIZE:
         raise ValueError("movie header does not declare %d bytes" % MOVIE_SIZE)
+    if sorted(ps.exports_of(ps.read_tags(data)[0]).values()) != sorted(ps.GLYPHS):
+        raise ValueError("movie does not export the expected glyph slots")
 
 
 def build_one(which, game, dest, pictures, dirs, env, style):
@@ -186,10 +184,12 @@ def build_movies(game, dest=None, pc_pictures=None, dirs=None, env=None, log=pri
         selected = {"keyboard"}
     elif mode in ("ps", "playstation", "dualsense", "dualshock"):
         selected = {"PlayStation"}
-    else:
+    elif mode == "auto":
         selected = set(SETS)
+    else:
+        selected = set()
     enabled = lambda name: env.get(name, "0").strip().lower() in ("1", "true", "yes", "on")
-    style = "native" if enabled("VICTORY_NATIVE_INPUT") or enabled("VICTORY_PC_CONTROLS") else "pc" if enabled("VICTORY_KBM_PC") else "default"
+    style = "native" if enabled("VICTORY_NATIVE_INPUT") else "pc" if enabled("VICTORY_KBM_PC") or enabled("VICTORY_PC_CONTROLS") else "default"
     done = {}
     for which in SETS:
         if which not in selected:
@@ -198,6 +198,10 @@ def build_movies(game, dest=None, pc_pictures=None, dirs=None, env=None, log=pri
         try:
             done[which] = build_one(which, game, dest, pc_pictures, dirs, env, style)
         except Exception as error:  # noqa: BLE001 - report one set without preventing the other
+            # Do not let a stale generated movie survive a failed rebuild.
+            target = os.path.join(dest, SETS[which][0])
+            if stamp_of(target) is not None:
+                remove_ours(target)
             done[which] = "failed: %s" % error
     built = [which for which, result in done.items() if result.startswith("built")]
     if built:
@@ -211,11 +215,17 @@ def build_movies(game, dest=None, pc_pictures=None, dirs=None, env=None, log=pri
 
 def main(argv):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--game", required=True, help="the game folder containing data.rpf")
+    ap.add_argument("--game", help="the game folder containing data.rpf")
+    ap.add_argument("--detect-pad", action="store_true", help="print a Sony joystick hint, if unambiguous")
     ap.add_argument("--pc-glyphs", help="a folder of your own pictures for the keyboard set")
     ap.add_argument("--dest", help="where to write the movies (default: target/x86_64-pc-windows-msvc/release)")
     ap.add_argument("--verbose", action="store_true", help="also say what was left unchanged")
     args = ap.parse_args(argv)
+    if args.detect_pad:
+        print(detect_pad_hint())
+        return 0
+    if not args.game:
+        ap.error("--game is required to build movies")
     done = build_movies(args.game, args.dest, args.pc_glyphs)
     if args.verbose:
         for which, result in done.items():
