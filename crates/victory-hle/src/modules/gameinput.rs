@@ -411,7 +411,7 @@ struct PadState {
 }
 
 /// A new button press or deliberate analog motion, not release or idle jitter.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn prompt_pad_activity(pad: PadState, previous: PadState) -> bool {
     let moved = |value: f32, old: f32| value.abs() >= 0.30 && (value - old).abs() >= 0.15;
     pad.buttons & !previous.buttons != 0
@@ -1036,7 +1036,7 @@ impl State {
             self.prompt_pads = pads;
             // Host keyboard and mouse sampling are foreground-gated; also gate
             // pad activity here even when the gamepad focus option is disabled.
-            if host::focused() {
+            if (new_key || mouse_activity || pad_activity) && host::focused() {
                 super::glyphs::note_activity(new_key || mouse_activity, pad_activity);
             }
         }
@@ -2681,6 +2681,22 @@ mod tests {
             [true, false, true]
         );
         assert_eq!(buttons.update([false, false, false], false), [false; 3]);
+    }
+
+    #[test]
+    fn prompt_activity_ignores_drift_and_button_release() {
+        let idle = PadState::default();
+        let pressed = PadState { buttons: A, ..idle };
+        assert!(prompt_pad_activity(pressed, idle));
+        assert!(!prompt_pad_activity(pressed, pressed));
+        assert!(!prompt_pad_activity(idle, pressed));
+        let drift = PadState { right_x: 0.12, ..idle };
+        assert!(!prompt_pad_activity(drift, idle));
+        let moved = PadState { right_x: 0.55, ..idle };
+        assert!(prompt_pad_activity(moved, drift));
+        let jitter = PadState { right_x: 0.58, ..idle };
+        assert!(!prompt_pad_activity(jitter, moved));
+        assert!(!prompt_pad_activity(idle, moved));
     }
 
     #[test]
