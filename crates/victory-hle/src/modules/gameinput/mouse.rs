@@ -246,6 +246,8 @@ impl WheelStick {
 /// Snapshot returned to `gameinput.rs` in `VICTORY_NATIVE_INPUT=1` mode.
 #[derive(Default)]
 pub(super) struct NativeMouse {
+    /// Whether this sample belongs to the focused, captured title window.
+    pub(super) active: bool,
     /// Held mouse buttons bitmask: bit 0=LMB, 1=RMB, 2=MMB, 3=X1, 4=X2.
     pub(super) buttons: u8,
     /// Scroll wheel notches since previous poll (+up, -down).
@@ -770,6 +772,7 @@ pub(super) fn read_native() -> NativeMouse {
     let raw = std::mem::take(&mut state.raw_delta);
     let stick = state.motion.last_stick;
     NativeMouse {
+        active: true,
         buttons,
         wheel,
         raw,
