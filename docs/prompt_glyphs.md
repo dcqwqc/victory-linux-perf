@@ -7,13 +7,16 @@ Generated movies contain game-derived data and must never be published.
 
 Set VICTORY_PROMPTS=auto, pc, ps or xbox before launching. The standard Linux
 run script defaults to auto. The executable itself defaults to xbox unless
-explicitly configured. Auto selects PC when XInput has no connected pad, Xbox
-for a connected pad, or PlayStation for a connected pad with
-VICTORY_PROMPT_PAD=ps. On Linux the launcher sets this hint automatically when
+explicitly configured. Auto uses the last meaningful input observed before the first
+movie load: a new keyboard/mouse press or deliberate mouse motion selects PC,
+even if a controller is connected. With no observed input, auto falls back
+to device presence (PC without a pad, Xbox with a pad). A connected pad
+uses PlayStation instead of Xbox when VICTORY_PROMPT_PAD=ps. Releases,
+small analog jitter and simultaneous device activity do not switch family. On Linux the launcher sets this hint automatically when
 exactly one joystick reports Sony vendor ID 054c. XInput does not expose the
 real controller manufacturer; ambiguous or translated devices need a manual
 ps override. The library is cached, so
-changing devices or layout requires restarting the game. Missing or invalid
+changing devices or layout after the first movie load still requires restarting the game. This is not live glyph switching. Missing or invalid
 movies, unknown modes and unmatched archive reads leave the original intact.
 
 Run the generator manually with:
@@ -44,3 +47,27 @@ are adapted from [ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy)
 commit afb511541e902c9ed277d180f0b05faa5d9dcd9a, under GPL-3.0. Victory-specific
 changes include input layouts, build orchestration, runtime integration and
 tests. See LICENSE. No game drawings or generated movies are included.
+
+## Runtime verification
+
+Use the native UI rather than a second desktop overlay. The current GFX
+library contains cached one-frame sprites, so dynamic action-aware glyphs
+require a verified UI integration point in the title, not a second archive
+read. InputIconV2's initializePress/initializeHold paths and device suffix
+selection are candidates, but no runtime hook is assumed here.
+
+Before deploying input changes on Tachibana, verify the following under both
+Series S and Series X with identical output and runtime flags:
+
+- Start with a connected pad, press a keyboard key before movie load, and
+  check the selected family; repeat with controller input and explicit modes.
+- Hold movement, edit/remove its binding, press another key to reload the
+  configuration, release movement, and confirm the original axis clears.
+- Scroll the map or weapon wheel, Alt-Tab, and confirm all wheel and cursor
+  state is neutral before refocus. Test both mouse buttons and simultaneous
+  keys. Do not compare screenshots from different render profiles.
+- Capture actual HUD prompts in play, vehicle, map and pause contexts, and
+  record frame times with the performance agent before and after the patch.
+
+No archive writes, proprietary assets, new background input capture or
+renderer settings are needed for these checks.
