@@ -889,6 +889,14 @@ impl State {
         let stand_in = if mouse::native_input() {
             const WHEEL_HOLD_US: u64 = 55_000;
             let nm = mouse::read_native();
+            // The wheel and menu integrators live outside the capture object.
+            // Neutral samples alone do not clear their latched state on Alt-Tab.
+            if !nm.active {
+                self.wheel_hold = (0, 0);
+                self.zoom_hold = (0, 0);
+                self.menu_stepper.clear();
+                self.wheel_stick.clear();
+            }
             let in_menu = victory_loader::keyboard_events::IN_MENU.load(Ordering::Relaxed);
             let in_map = victory_loader::keyboard_events::IN_MAP.load(Ordering::Relaxed);
             let in_wheel = victory_loader::keyboard_events::IN_WHEEL.load(Ordering::Relaxed);
