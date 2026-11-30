@@ -17,7 +17,7 @@
 //! response of `S` partitions takes `S + 2` blocks; a last block that starts
 //! with the word `0xFFFFACE1` is a reduction table (which bins of which
 //! blocks the hardware may skip), not part of the response. Found by
-//! feeding the tool known impulses; see `docs/xbox-api-notes.md`.
+//! feeding the tool known impulses.
 //!
 //! Each block repeats the partition before it, so the taps are recovered
 //! exactly ([`blocks_to_samples`]): the first half of a block, which should
