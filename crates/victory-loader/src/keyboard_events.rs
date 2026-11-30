@@ -478,6 +478,16 @@ fn retranslate_held(base: usize, in_menu: bool) {
     }
 }
 
+/// Held pad sources must receive their release even if a live edit removed
+/// the key or replaced its binding with a meta-action. An empty action pair
+/// deliberately skips meta-action handling; apply_release uses HELD instead.
+fn event_key_actions(entries: &[KeyEntry], key: u32, releasing_held: bool) -> Option<(Vec<u32>, Vec<u32>)> {
+    if releasing_held {
+        return Some((Vec::new(), Vec::new()));
+    }
+    entries.iter().find(|(k, _, _)| *k == key).map(|(_, play, menu)| (play.clone(), menu.clone()))
+}
+
 fn parse_key_actions(spec: &str) -> Vec<KeyEntry> {
     let hex = |x: &str| u32::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok();
     spec.split(',')
@@ -621,13 +631,18 @@ fn resolve_active_sources(base: usize, actions: &[u32]) -> Option<(u32, Vec<(u32
 /// On the title's thread, inside the keyboard's event broadcast.
 unsafe fn translate(me: &Relay, e: &Event) {
     let key = e.source >> 8;
+    // A release belongs to the sources selected on key-down, not to the
+    // current binding. Drop the HELD lock before acquiring KEY_MAP: the
+    // context watcher can acquire these locks in the opposite order.
+    let releasing_held = e.kind == 11
+        && HELD.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|h| h.key == key);
     let (play, menu) = {
         let mut map = KEY_MAP.lock().unwrap_or_else(|p| p.into_inner());
         if e.kind == 7 {
             map.refresh();
         }
-        let Some((_, play, menu)) = map.entries.iter().find(|(k, _, _)| *k == key) else { return };
-        (play.clone(), menu.clone())
+        let Some(actions) = event_key_actions(&map.entries, key, releasing_held) else { return };
+        actions
     };
     let base = IMAGE.load(Ordering::Relaxed);
     // SAFETY (both): the title's action array and its objects, read only.
@@ -1058,6 +1073,25 @@ mod tests {
         assert_eq!(map[3].0, 0x82);
         assert_eq!(map[4].0, 0x74);
         assert_eq!(map.len(), 5);
+    }
+
+    #[test]
+    fn a_held_key_releases_its_original_sources_after_a_live_remap() {
+        let key = b'W' as u32;
+        let mut held = Vec::new();
+        let mut events = Vec::new();
+        let mut emit = |s, k, v| events.push((s, k, v));
+        apply_press(&mut held, key, 0x3011, true, -1.0, &mut emit);
+        let removed = parse_native_keys("E = INPUT_CONTEXT");
+        let remapped = parse_native_keys("W = VERTEX_WALK_HOLD");
+        assert!(event_key_actions(&removed, key, false).is_none());
+        assert_eq!(event_key_actions(&remapped, key, false), Some((vec![WALK_HOLD], vec![])));
+        for map in [&removed, &remapped] {
+            assert_eq!(event_key_actions(map, key, true), Some((vec![], vec![])));
+        }
+        apply_release(&mut held, key, &mut emit);
+        assert!(held.is_empty());
+        assert_eq!(events, vec![(0x3011, 3, -1.0), (0x3011, 3, 0.0)]);
     }
 
     #[test]
