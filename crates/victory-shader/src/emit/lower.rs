@@ -1650,6 +1650,23 @@ pub(super) fn with_mask_ops_on_numbers<R>(translate: impl FnOnce() -> R) -> R {
     result
 }
 
+/// Keep a console wave64 UAV writer in one wave on a capable host.
+/// This preserves wave width, not all cross-lane memory ordering.
+fn preserve_uav_wave(enabled: bool, native_wave64: bool, host_max: u32, writes_uavs: bool) -> bool {
+    enabled && native_wave64 && host_max >= 64 && writes_uavs
+}
+
+#[cfg(test)]
+#[test]
+fn preserve_uav_wave_only_for_eligible_writers() {
+    assert!(preserve_uav_wave(true, true, 64, true));
+    assert!(!preserve_uav_wave(false, true, 64, true));
+    assert!(!preserve_uav_wave(true, false, 64, true));
+    assert!(!preserve_uav_wave(true, true, 32, true));
+    assert!(!preserve_uav_wave(true, true, 0, true));
+    assert!(!preserve_uav_wave(true, true, 64, false));
+}
+
 pub(super) fn host_max_wave() -> u32 {
     THREAD_MAX_WAVE
         .get()
@@ -2041,7 +2058,15 @@ impl<'a> Lower<'a> {
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
+            // Native-wave part of Marvisak/VIctory#3854, opt-in for validation.
+            static KEEP_UAV_WAVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let keep_uav_wave = preserve_uav_wave(
+                *KEEP_UAV_WAVE.get_or_init(|| std::env::var_os("VICTORY_WAVE64_UAV").is_some_and(|v| v == "1")),
+                x.native.wave64,
+                host_max_wave(),
+                writes_uavs,
+            );
+            if console_lanes || one_wave && s.lds_dwords > 0 || keep_uav_wave {
                 s.wave_size = Some(wave);
             }
         }
