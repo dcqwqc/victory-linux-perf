@@ -541,14 +541,26 @@ mod tests {
             ),
             S_OK
         );
-        let ir = vec![0f32; 0x800];
+        // The response is a half-gain echo one frame late, in the console's
+        // blocks: block k holds bins 0..P of the 2P-point FFT of taps
+        // (k - 1) P .. (k + 1) P, and a third block is silence (`convolve`).
+        let p = 0x400usize;
+        let tau = 2.0 * std::f64::consts::PI;
+        let mut ir = vec![0f32; 3 * 2 * p];
+        for (k, at) in [(0usize, p + 1), (1, 1)] {
+            for b in 0..p {
+                let a = -tau * (at * b) as f64 / (2 * p) as f64;
+                ir[k * 2 * p + 2 * b] = (0.5 * a.cos()) as f32;
+                ir[k * 2 * p + 2 * b + 1] = (0.5 * a.sin()) as f32;
+            }
+        }
         // Stereo convolution with option 2, as the title asks for.
         let desc = StreamDesc {
             kind: CONVOLUTION,
             options: 2,
             frames: 0x400,
             channels: 2,
-            ir_floats: 0x800,
+            ir_floats: ir.len() as u32,
             ir: ir.as_ptr(),
         };
         let (mut status, mut stream) = (std::ptr::null(), std::ptr::null_mut());
@@ -567,7 +579,13 @@ mod tests {
         // SAFETY: the stream's status block.
         let (completed, result) = unsafe { ((*status).completed, (*status).result) };
         assert_eq!((completed, result), (ticket, S_OK));
-        assert!(output.iter().all(|&s| s == 0.0));
+        // The echo: each channel is the input a frame late at half gain.
+        for (c, channel) in output.chunks(0x400).enumerate() {
+            assert!(channel[0].abs() < 1e-4, "channel {c}: {}", channel[0]);
+            for (i, &s) in channel.iter().enumerate().skip(1) {
+                assert!((s - 0.25).abs() < 1e-4, "channel {c} frame {i}: {s}");
+            }
+        }
         assert_eq!(XDspDeactivate(stream), S_OK);
 
         // A response that delays by 3 samples and halves, given in place
@@ -575,6 +593,7 @@ mod tests {
         let mut ir = vec![0f32; 0x800];
         ir[3] = 0.5;
         let desc = StreamDesc {
+            ir_floats: 0x800,
             ir: ir.as_ptr(),
             ..desc
         };
