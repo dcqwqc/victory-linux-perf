@@ -132,6 +132,10 @@ fn build() -> [u8; 32] {
             }
             bytes.push(0);
         }
+        // Preserve the existing translation key when this experiment is off.
+        if std::env::var_os("VICTORY_WAVE64_UAV").is_some_and(|v| v == "1") {
+            bytes.extend_from_slice(b"VICTORY_WAVE64_UAV=1");
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         // Renderer port 5 (`VICTORY_PORT_CBV=1`): constant buffers read as raw
