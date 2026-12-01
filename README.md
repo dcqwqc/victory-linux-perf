@@ -95,6 +95,12 @@ Put them in `run.conf` or on the command line (`./run.sh play KEY=VAL`, `./play.
 | `VICTORY_STAND_IN_REMAKE` | auto | stand-in views made anew, not copied (auto: where the host's views are 64 bytes) |
 | `VICTORY_TITLE_WATCHDOG` | off | `1`: the title's hang handlers (a cross-queue wait's and its heartbeat watchdog) stop the run as on the console |
 | `VICTORY_SKIP_BINK` | off | `1`: skip the title's movies that play once (logos, intro); `all`: the looping menu backgrounds too (they stay dark) |
+| `VICTORY_QUAD_GUARD` | off | `1`: pixel quad reads (DPP) take only from lanes that ran the block; `2`: pixel `ds_swizzle` quad reads too. Glass drawn by one pixel shader otherwise shows coloured blocks (re-run `./run.sh shaders`) |
+| `VICTORY_KEEP_GPU_WRITTEN` | on | `0`: an upload from title memory may overwrite levels a GPU copy wrote into a texture (the baked decorations on faces and shirts showed confetti) |
+| `VICTORY_BC7_DICTIONARY` | on | `0`: the old reading of the BC7 table's entries (31 indices, one pixel early) |
+| `VICTORY_LOD_SCALE` | off | e.g. `0.35`: how far detailed models reach (1.0, the title's, is 1,000 m; 0.05 to 1.0); fewer draws, more pop-in. Kept against the title's later resets |
+| `VICTORY_SMALL_CULL` | off | e.g. `2.5`: small objects go sooner the higher it is (the title's 1.0; 0.25 to 16) |
+| `VICTORY_VEHICLE_LOD_BIAS` | off | e.g. `0.5`: simpler distant vehicles the higher it is (the title's 0.0; -2 to 4) |
 | `VICTORY_BVH_BUILDER` | off | `1`: experimental ray tracing |
 | `VICTORY_LOOP_CAPS` | off | `<hash>=<cap>[,…]`: a lower loop limit for the named shaders (16 hex digits from the log), e.g. `a1b20bc47e3c9597=512,e8c962358d862e3f=512` for the ray traversal lanes stuck on bad nodes; ray tracing only |
 | `VICTORY_SWEEP_SETTLE` | off | `1`: the sweep of idle host objects first waits until the card has run everything sent (the card runs empty every 1.5 s, a long frame each time), as before |
