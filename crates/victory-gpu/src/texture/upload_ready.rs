@@ -28,8 +28,8 @@ pub(super) fn full_read(got: usize, expected: usize) -> bool {
     expected != 0 && got == expected
 }
 
-pub(super) fn usable_read(got: usize, bytes: &[u8]) -> bool {
-    full_read(got, bytes.len()) || (got > 0 && got < bytes.len() && bytes.iter().any(|&b| b != 0))
+pub(super) fn usable_read(got: usize, bytes: &[u8], initialized: bool) -> bool {
+    full_read(got, bytes.len()) || (got > 0 && got < bytes.len() && (!initialized || bytes.iter().any(|&b| b != 0)))
 }
 
 pub(crate) struct UploadStamp(AtomicU64);
@@ -126,10 +126,11 @@ mod tests {
 
     #[test]
     fn partial_zero_bytes_cannot_replace_valid_staging() {
-        assert!(!usable_read(1, &[0, 0, 0, 0]));
-        assert!(!usable_read(0, &[1, 0, 0, 0]));
-        assert!(usable_read(4, &[0, 0, 0, 0]));
-        assert!(usable_read(1, &[1, 0, 0, 0]));
+        assert!(!usable_read(1, &[0, 0, 0, 0], true));
+        assert!(!usable_read(0, &[1, 0, 0, 0], false));
+        assert!(usable_read(4, &[0, 0, 0, 0], true));
+        assert!(usable_read(1, &[1, 0, 0, 0], true));
+        assert!(usable_read(1, &[0, 0, 0, 0], false));
     }
 
     #[test]

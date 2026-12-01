@@ -1508,7 +1508,7 @@ impl Staging {
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
                 let got = read_count(self.memory, read);
-                if !upload_ready::usable_read(got, read) {
+                if !upload_ready::usable_read(got, read, self.initialized.get()) {
                     last.asked = 0;
                     crate::descriptor::host::read_short(self.memory as u64);
                 } else {
@@ -1617,7 +1617,7 @@ impl Staging {
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
                 let got = read_count(self.memory, read);
-                if !upload_ready::usable_read(got, read) {
+                if !upload_ready::usable_read(got, read, self.initialized.get()) {
                     last.asked = 0;
                     crate::descriptor::host::read_short(self.memory as u64);
                     return false;
@@ -1740,7 +1740,7 @@ impl Staging {
         use std::sync::atomic::Ordering::Relaxed;
         let start = self.memory as u64;
         let mut there = 0;
-        let got = with_read(size, |read| {
+        let (got, accepted) = with_read(size, |read| {
             let mut got = 0;
             for _ in 0..4 {
                 got = crate::host::read_there(self.memory, read) as u64;
@@ -1750,15 +1750,13 @@ impl Staging {
                 }
                 crate::watch::change_over();
             }
-            if !upload_ready::usable_read(got as usize, read)
-                || !self.stage(last, read, Some(digest(read)), got == size as u64) {
-                return 0;
-            }
-            got
+            let accepted = upload_ready::usable_read(got as usize, read, self.initialized.get())
+                && self.stage(last, read, Some(digest(read)), got == size as u64);
+            (got, accepted)
         });
         last.partial = Some(crate::frame::current());
         UNLOCKED[2].fetch_add(1, Relaxed);
-        if got < there.max(self.expected.load(Relaxed)) {
+        if !accepted || got < there.max(self.expected.load(Relaxed)) {
             UNLOCKED[3].fetch_add(1, Relaxed);
             last.asked = 0;
             crate::descriptor::host::read_short(start);

@@ -2738,23 +2738,22 @@ impl HostHeap {
         let mut flipped = 0;
         for f in ready {
             let _made = self.made.lock(f.index);
+            let clear_pending = || {
+                if f.new_pending {
+                    self.new_pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&(f.index, f.key));
+                }
+            };
             let current = heap.handle(f.index) == Some(f.handle) && checked_record_key(f.handle) == f.key;
-            if f.new_pending && current && f.needs_upload && !f.expected.upload_stamp.completed(finished) {
-                let frame = crate::frame::current();
-                self.textures.lock().unwrap_or_else(|e| e.into_inner()).changed(f.index, frame, frame + 1);
-                self.flips.push(f);
-                continue;
-            }
-            if f.new_pending {
-                self.new_pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&(f.index, f.key));
-            }
             if !current {
+                clear_pending();
                 continue;
             }
             let Some(shown) = self.made.get(f.index) else {
+                clear_pending();
                 continue;
             };
             if shown == f.key && self.kept_in(f.index).is_some() {
+                clear_pending();
                 continue;
             }
             // Written again since, or made null: that write is in the queue.
@@ -2762,6 +2761,7 @@ impl HostHeap {
             let view = view_at(f.key as u32, (f.key >> 32) as u32);
             let there = shown != 0 || f.late.is_some();
             let (true, true, Some(view)) = (f.key != 0 && checked_record_key(f.handle) == f.key, there, view) else {
+                clear_pending();
                 FLIPPED[1].fetch_add(1, Relaxed);
                 LATE[4].fetch_add(u64::from(f.late.is_some()), Relaxed);
                 continue;
@@ -2773,27 +2773,32 @@ impl HostHeap {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let len = crate::resource::placed_bytes(resource).unwrap_or(1);
                 if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
+                    clear_pending();
                     LATE[4].fetch_add(1, Relaxed);
                     continue;
                 }
-            }
-            if f.needs_upload && !f.expected.upload_stamp.completed(finished) {
-                let frame = crate::frame::current();
-                self.textures.lock().unwrap_or_else(|e| e.into_inner()).changed(f.index, frame, frame + 1);
-                continue;
             }
             let made = staged(self.sampler, 0).and_then(|at| make(&view, at));
             use windows::core::Interface;
             let matches = made.as_ref().and_then(|kept| kept.as_ref())
                 .is_some_and(|actual| actual.as_raw() == f.expected.texture.as_raw());
             if checked_record_key(f.handle) != f.key {
+                clear_pending();
                 continue;
             }
             if !matches {
+                clear_pending();
                 let frame = crate::frame::current();
                 self.textures.lock().unwrap_or_else(|e| e.into_inner()).changed(f.index, frame, frame);
                 continue;
             }
+            if f.needs_upload && !f.expected.upload_stamp.completed(finished) {
+                let frame = crate::frame::current();
+                self.textures.lock().unwrap_or_else(|e| e.into_inner()).changed(f.index, frame, frame + 1);
+                if f.new_pending { self.flips.push(f); }
+                continue;
+            }
+            clear_pending();
             if let Some(kept) = made {
                 #[cfg(feature = "diagnostics")]
                 note_before(f.index, shown, if f.late.is_some() { "shown after its upload" } else { "flip" });
