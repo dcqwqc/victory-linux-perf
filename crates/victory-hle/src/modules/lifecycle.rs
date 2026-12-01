@@ -385,12 +385,26 @@ extern "system" fn window_proc(
     }
     if message == wm::WM_SETCURSOR
         && (lparam as u32 & 0xFFFF) == wm::HTCLIENT
-        && super::gameinput::cursor_locked()
+        && super::gameinput::mouse_look_available()
     {
-        // SAFETY: hides the cursor only inside our client area on the UI thread.
-        unsafe { wm::SetCursor(std::ptr::null_mut()) };
-        if super::gameinput::take_clip_pending() {
-            clip_to_client(hwnd);
+        // SAFETY: queries the foreground window without modifying it.
+        let focused = unsafe { wm::GetForegroundWindow() == hwnd };
+        let clip_pending = focused && super::gameinput::take_clip_pending();
+        if focused && super::gameinput::cursor_locked() {
+            // SAFETY: hides the cursor on the UI thread inside our client area.
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            if clip_pending {
+                clip_to_client(hwnd);
+            }
+        } else {
+            // SAFETY: the shared system arrow, set on the UI thread inside our client area.
+            unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+            if clip_pending {
+                // Wine uses cursor visibility to choose the Wayland constraint.
+                // SAFETY: a null rectangle releases the foreground window's clip.
+                let released = unsafe { wm::ClipCursor(std::ptr::null()) } != 0;
+                tracing::info!(released, "mouse look: cursor shown and clip released on the window thread");
+            }
         }
         return 1;
     }

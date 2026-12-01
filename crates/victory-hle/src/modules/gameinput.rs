@@ -130,6 +130,12 @@ pub(crate) fn cursor_locked() -> bool {
     CURSOR_LOCKED.load(Ordering::Relaxed)
 }
 
+/// The stand-in mouse look owns cursor visibility in PC keyboard and mouse mode.
+#[cfg(windows)]
+pub(crate) fn mouse_look_available() -> bool {
+    pc_kbm() && !mouse::enabled()
+}
+
 #[cfg(windows)]
 static CLIP_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -169,15 +175,73 @@ fn mouse_sens() -> f32 {
     *SENS
 }
 
-/// A left click into the game window turns mouse look on, as PC games
-/// capture the mouse on the first click (`VICTORY_KBM_PC=1`; on by default,
-/// `VICTORY_MOUSE_AUTOLOCK=0`: only F2 or `` ` `` turns it on). That click
-/// itself does not fire (no RT): it only captures.
+/// Capture in the focused game window by default. With
+/// `VICTORY_MOUSE_AUTOLOCK=0`, only F2 or the backtick key captures.
 #[cfg(windows)]
 fn mouse_autolock() -> bool {
     static ON: LazyLock<bool> =
         LazyLock::new(|| std::env::var("VICTORY_MOUSE_AUTOLOCK").map_or(true, |v| parse_env_flag(&v)));
     *ON
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default, PartialEq, Eq)]
+enum CapturePreference {
+    #[default]
+    Automatic,
+    MenuReleased,
+    ManuallyReleased,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct MouseCapture {
+    preference: CapturePreference,
+    menu_was_down: bool,
+    toggle_was_down: bool,
+    lmb_was_down: bool,
+}
+
+#[cfg(any(windows, test))]
+impl MouseCapture {
+    fn update(
+        &mut self,
+        locked: bool,
+        menu_down: bool,
+        toggle_down: bool,
+        lmb_down: bool,
+        auto_capture: bool,
+    ) -> Option<bool> {
+        let menu_pressed = menu_down && !self.menu_was_down;
+        let toggle_pressed = toggle_down && !self.toggle_was_down;
+        let clicked = lmb_down && !self.lmb_was_down;
+        self.menu_was_down = menu_down;
+        self.toggle_was_down = toggle_down;
+        self.lmb_was_down = lmb_down;
+
+        if menu_down {
+            if menu_pressed {
+                self.preference = match self.preference {
+                    CapturePreference::MenuReleased => CapturePreference::Automatic,
+                    _ => CapturePreference::MenuReleased,
+                };
+            }
+            return locked.then_some(false);
+        }
+        if toggle_pressed {
+            self.preference = if locked {
+                CapturePreference::ManuallyReleased
+            } else {
+                CapturePreference::Automatic
+            };
+            return Some(!locked);
+        }
+        if !locked && auto_capture && (clicked || self.preference == CapturePreference::Automatic) {
+            self.preference = CapturePreference::Automatic;
+            return Some(true);
+        }
+        None
+    }
 }
 
 /// The dead zone of a pad's sticks, a share of their travel
@@ -1876,13 +1940,11 @@ mod host {
         empty_until: [Option<Instant>; PADS],
         mouse_locked: bool,
         just_locked: bool,
-        toggle_was_down: bool,
+        capture: MouseCapture,
         anchor: (i32, i32),
         mouse_last_poll: Option<Instant>,
         mouse_look: MouseLook,
         mouse_buttons: MouseButtons,
-        /// The left button was down at the last poll (edge for autolock).
-        lmb_was_down: bool,
         /// The click that captured the mouse: not a trigger until released.
         capture_click: bool,
         /// The pretend mouse of `VICTORY_MOUSE_MOVE` (scripted measurements).
@@ -1966,33 +2028,26 @@ mod host {
             }
             self.mouse_locked = locked;
             CURSOR_LOCKED.store(locked, Ordering::Release);
-            CLIP_PENDING.store(locked, Ordering::Release);
-            // Keep the cursor inside the client area while locked. Under
-            // Wine on Wayland (XWayland) a cursor warp is only honoured
-            // reliably while the pointer is confined; without it the cursor
-            // runs into the screen edge and the camera stops turning.
+            CLIP_PENDING.store(true, Ordering::Release);
+            // Constrain the cursor before the first warp. The window thread reapplies
+            // the clip after hiding the cursor to get a Wayland pointer lock.
             let clip = if locked { hwnd.and_then(client_rect_screen) } else { None };
-            // SAFETY: a valid RECT or null (null frees the cursor).
-            unsafe {
-                match clip {
-                    Some((left, top, right, bottom)) => {
-                        let rect = RECT { left, top, right, bottom };
-                        ClipCursor(&rect);
-                    }
-                    None => {
-                        ClipCursor(std::ptr::null());
-                    }
-                }
+            if let Some((left, top, right, bottom)) = clip {
+                let rect = RECT { left, top, right, bottom };
+                // SAFETY: the foreground window rectangle is valid.
+                unsafe { ClipCursor(&rect) };
             }
             if let Some(hwnd) = hwnd {
-                // Prompt the window's UI thread to run WM_SETCURSOR right away
-                // so the cursor hides/reappears the instant `~`/`F2`/`Esc`/`P`
-                // is pressed, even before moving the mouse.
+                // Wine applies the constraint using the cursor visibility on the window thread.
                 let lparam = (HTCLIENT as isize) | ((WM_MOUSEMOVE as isize) << 16);
                 // SAFETY: asynchronous post to our own process's foreground window.
-                unsafe {
-                    let _ = PostMessageW(hwnd, WM_SETCURSOR, hwnd as usize, lparam);
+                if unsafe { PostMessageW(hwnd, WM_SETCURSOR, hwnd as usize, lparam) } != 0 {
+                    return;
                 }
+            }
+            if !locked {
+                // SAFETY: null releases our previous clip if the window lost focus.
+                unsafe { ClipCursor(std::ptr::null()) };
             }
         }
 
@@ -2004,9 +2059,7 @@ mod host {
             self.just_locked = false;
             self.mouse_look.reset();
             self.mouse_last_poll = None;
-            self.toggle_was_down = false;
             self.mouse_buttons.reset();
-            self.lmb_was_down = false;
             self.capture_click = false;
         }
     }
@@ -2128,27 +2181,6 @@ mod host {
                 unsafe { GetAsyncKeyState(vk) < 0 }
             };
 
-            // Toggle mouse-look lock with F2 (0x71, layout-independent) or
-            // VK_OEM_3 (0xC0, `` ` `` / `~` on US layouts).
-            let toggle_down = key_down(0x71) || key_down(0xC0);
-            if toggle_down && !self.toggle_was_down {
-                let next = !self.mouse_locked;
-                self.set_mouse_locked(next, Some(hwnd));
-                self.just_locked = next;
-                self.mouse_look.reset();
-                tracing::info!(locked = next, "mouse look toggled");
-            }
-            self.toggle_was_down = toggle_down;
-
-            // Esc (0x1B) or P opens the pause menu and frees the mouse so the
-            // user is never trapped in mouse-look mode.
-            if self.mouse_locked && (key_down(0x1B) || key_down(i32::from(b'P'))) {
-                self.set_mouse_locked(false, Some(hwnd));
-                self.just_locked = false;
-                self.mouse_look.reset();
-                tracing::info!("mouse look unlocked (menu key)");
-            }
-
             let Some((c_left, c_top, c_right, c_bottom)) = client_rect_screen(hwnd) else {
                 self.disarm_mouse(Some(hwnd), "client unavailable");
                 return PadState::default();
@@ -2160,18 +2192,28 @@ mod host {
                 return PadState::default();
             }
 
-            // Autolock: a fresh left click inside the client area captures.
+            let menu_down = key_down(0x1B) || key_down(i32::from(b'P'));
+            let toggle_down = key_down(0x71) || key_down(0xC0);
             let lmb_down = key_down(0x01);
-            let in_client_now =
+            let in_client =
                 (c_left..c_right).contains(&pos.x) && (c_top..c_bottom).contains(&pos.y);
-            if mouse_autolock() && !self.mouse_locked && lmb_down && !self.lmb_was_down && in_client_now {
-                self.set_mouse_locked(true, Some(hwnd));
-                self.just_locked = true;
-                self.capture_click = true;
+            if let Some(locked) = self.capture.update(
+                self.mouse_locked,
+                menu_down,
+                toggle_down,
+                lmb_down,
+                mouse_autolock() && in_client,
+            ) {
+                self.set_mouse_locked(locked, Some(hwnd));
+                self.just_locked = locked;
+                self.capture_click = lmb_down;
                 self.mouse_look.reset();
-                tracing::info!("mouse look on (left click into the window; F2 / Esc toggle)");
+                if locked {
+                    tracing::info!("mouse look on (Esc frees the pointer)");
+                } else {
+                    tracing::info!(menu_down, "mouse look unlocked");
+                }
             }
-            self.lmb_was_down = lmb_down;
             if self.capture_click && !lmb_down {
                 self.capture_click = false;
             }
@@ -2230,10 +2272,8 @@ mod host {
                 (0.0, 0.0)
             };
 
-            let in_client =
-                (c_left..c_right).contains(&pos.x) && (c_top..c_bottom).contains(&pos.y);
             let [mut lmb, rmb, mmb] = self.mouse_buttons.update(
-                [key_down(0x01), key_down(0x02), key_down(0x04)],
+                [lmb_down, key_down(0x02), key_down(0x04)],
                 self.mouse_locked || in_client,
             );
             if self.capture_click {
@@ -2392,6 +2432,29 @@ mod tests {
     use crate::HostPolicy;
     use victory_loader::Provenance;
     use victory_pe::ImportSymbol;
+
+    #[test]
+    fn mouse_capture_automatically_resumes_after_the_pause_key() {
+        let mut capture = MouseCapture::default();
+        assert_eq!(capture.update(false, false, false, false, false), None);
+        assert_eq!(capture.update(false, false, false, false, true), Some(true));
+        assert_eq!(capture.update(true, true, false, true, true), Some(false));
+        assert_eq!(capture.update(false, true, false, true, true), None);
+        assert_eq!(capture.update(false, false, false, true, true), None);
+        assert_eq!(capture.update(false, true, false, false, true), None);
+        assert_eq!(capture.update(false, false, false, false, true), Some(true));
+    }
+
+    #[test]
+    fn mouse_capture_respects_manual_release_and_autolock_opt_out() {
+        let mut capture = MouseCapture::default();
+        assert_eq!(capture.update(false, false, false, true, false), None);
+        assert_eq!(capture.update(false, false, true, false, false), Some(true));
+        assert_eq!(capture.update(true, false, false, false, true), None);
+        assert_eq!(capture.update(true, false, true, false, true), Some(false));
+        assert_eq!(capture.update(false, false, false, false, true), None);
+        assert_eq!(capture.update(false, false, false, true, true), Some(true));
+    }
 
     #[test]
     fn a_pads_dead_zone_silences_rest_offset_and_keeps_full_travel() {
