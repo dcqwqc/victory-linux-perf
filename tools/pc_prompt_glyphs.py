@@ -905,9 +905,9 @@ class GlyphSet:
         xs = [p[0] for _, cs in entries for start, segs in cs for p in [start] + [q for s in segs for q in s[1:]]]
         ys = [p[1] for _, cs in entries for start, segs in cs for p in [start] + [q for s in segs for q in s[1:]]]
         x0, y0, x1, y1 = swf.BOUNDS.get(n, (0, 0, swf.BOX, swf.BOX))
-        # An invisible rectangle keeps the sprite at least as large as the Xbox glyph it stands in for.
+        # A zero-area diagonal keeps the sprite as large as the Xbox glyph without anything a highlight tint could fill.
         if not xs or min(xs) > x0 + 2 or min(ys) > y0 + 2 or max(xs) < x1 - 2 or max(ys) < y1 - 2:
-            g.items.append(movie.shape([swf.poly_contour([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])], swf.CLEAR))
+            g.items.append(movie.shape([swf.poly_contour([(x0, y0), (x1, y1)])], swf.CLEAR))
         for colour, contours in entries:
             g.items.append(movie.shape(contours, RGBA[colour]))
         return g
