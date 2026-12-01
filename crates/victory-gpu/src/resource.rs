@@ -1210,6 +1210,7 @@ pub(crate) struct HostTexture {
     pub(crate) grown: std::sync::atomic::AtomicBool,
     /// What the last submitted upload put in it.
     pub(crate) holds: std::sync::Arc<Holds>,
+    pub(crate) upload_stamp: crate::texture::UploadStamp,
     /// Who makes its first upload (`crate::texture::ahead`).
     pub(crate) ahead: std::sync::atomic::AtomicU8,
     /// Made whole from the store (`crate::texstore`): its levels below the
@@ -1225,7 +1226,7 @@ pub(crate) struct HostTexture {
 /// What a host copy was filled with last: the first level of it and the
 /// hash of the title memory it was read from.
 #[cfg(windows)]
-pub(crate) type Holds = std::sync::Mutex<Option<(u32, crate::texture::Digest)>>;
+pub(crate) type Holds = std::sync::Mutex<Option<(u32, crate::texture::Digest, u64)>>;
 
 /// [`HostTexture::serial`] of the last one made.
 #[cfg(windows)]
@@ -2692,6 +2693,7 @@ impl HostTexture {
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
+            upload_stamp: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             prefill: Default::default(),
             prefilled: Default::default(),
@@ -2719,6 +2721,7 @@ impl HostTexture {
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
+            upload_stamp: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             prefill: Default::default(),
             prefilled: Default::default(),
@@ -3461,7 +3464,9 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
 /// which bytes (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Digest)> {
-    *made_copy(resource)?.holds.lock().unwrap_or_else(|e| e.into_inner())
+    let copy = made_copy(resource)?;
+    let (first, digest, after) = (*copy.holds.lock().unwrap_or_else(|e| e.into_inner()))?;
+    (after <= crate::host::submissions().1 && copy.upload_stamp.completed(crate::host::submissions().1)).then_some((first, digest))
 }
 
 /// The resource for a texture placed at `address` with the resource

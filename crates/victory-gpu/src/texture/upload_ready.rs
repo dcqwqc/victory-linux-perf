@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[derive(Default)]
 pub(super) struct Ready(AtomicBool);
@@ -28,9 +28,56 @@ pub(super) fn full_read(got: usize, expected: usize) -> bool {
     expected != 0 && got == expected
 }
 
+pub(crate) struct UploadStamp(AtomicU64);
+
+impl Default for UploadStamp {
+    fn default() -> Self {
+        Self(AtomicU64::new(u64::MAX))
+    }
+}
+
+impl UploadStamp {
+    pub(crate) fn submitted(&self, submission: u64) {
+        assert!(submission != 0 && submission != u64::MAX);
+        self.0.store(submission, Ordering::Release);
+    }
+
+    pub(crate) fn ahead_completed(&self) {
+        self.0.store(0, Ordering::Release);
+    }
+
+    pub(crate) fn completed(&self, finished: u64) -> bool {
+        let submission = self.0.load(Ordering::Acquire);
+        submission != u64::MAX && submission <= finished
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorded_upload_requires_its_completed_submission() {
+        let stamp = UploadStamp::default();
+        assert!(!stamp.completed(500));
+        stamp.submitted(12);
+        assert!(!stamp.completed(11));
+        assert!(stamp.completed(12));
+        stamp.submitted(15);
+        assert!(!stamp.completed(14));
+        assert!(stamp.completed(15));
+    }
+
+    #[test]
+    fn completed_ahead_copy_is_distinct_from_never_uploaded() {
+        let stamp = UploadStamp::default();
+        assert!(!stamp.completed(0));
+        stamp.ahead_completed();
+        assert!(stamp.completed(0));
+        stamp.submitted(1);
+        assert!(!stamp.completed(0));
+        assert!(stamp.completed(1));
+    }
 
     #[test]
     fn new_staging_is_not_initialized() {

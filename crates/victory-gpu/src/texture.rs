@@ -19,6 +19,7 @@ pub(crate) mod ahead;
 pub(crate) mod action_memory;
 mod card;
 mod upload_ready;
+pub(crate) use upload_ready::UploadStamp;
 pub(crate) mod stamps;
 
 use std::collections::HashMap;
@@ -1006,7 +1007,7 @@ impl PreludeUpload {
                 crate::descriptor::host::levels_waiting(self.staging.memory as u64);
             }
         } else {
-            self.staging.note_held();
+            self.staging.note_held(crate::host::submissions().0);
         }
         let levels = self.staging.dirty_levels.swap(0, std::sync::atomic::Ordering::AcqRel);
         Some((first_upload, if first_upload || self.staging.on_demand || levels == 0 { u32::MAX } else { levels }))
@@ -1433,12 +1434,12 @@ impl Staging {
 
     /// The host copy holds what the staging buffer was filled from
     /// ([`unchanged`]).
-    fn note_held(&self) {
+    fn note_held(&self, after: u64) {
         let hash = {
             let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
             (self.initialized.get() && last.complete).then_some(last.hash).flatten()
         };
-        *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
+        *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash, after));
     }
 
     /// Detiles the texture memory into the staging buffer if it changed
@@ -2022,9 +2023,13 @@ pub(crate) fn compare_source(resource: This, first: u32, check: bool) -> (Option
     let Some(copy) = crate::resource::made_copy(resource) else {
         return (None, None);
     };
-    let Some((from, held)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
+    let Some((from, held, after)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
         return (None, None);
     };
+    let finished = crate::host::submissions().1;
+    if after > finished || !copy.upload_stamp.completed(finished) {
+        return (None, None);
+    }
     let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
         return (None, None);
     };
@@ -2048,7 +2053,10 @@ pub(crate) fn compare_source(resource: This, first: u32, check: bool) -> (Option
         let got = read_count(memory, read);
         if !upload_ready::full_read(got, size) { return (None, None); }
         let hash = digest(read);
-        if hash != held { return (None, None); }
+        if hash != held || *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) != Some((from, held, after))
+            || !copy.upload_stamp.completed(crate::host::submissions().1) {
+            return (None, None);
+        }
         let print = check_len.filter(|_| got == size).map(|n| {
             ((memory as u64, n as u64), snapshot_print(&read[..n], (n == size).then_some(hash)))
         });

@@ -2766,6 +2766,11 @@ impl HostHeap {
                     continue;
                 }
             }
+            if !f.new_pending && !f.expected.upload_stamp.completed(finished) {
+                let frame = crate::frame::current();
+                self.textures.lock().unwrap_or_else(|e| e.into_inner()).changed(f.index, frame, frame + 1);
+                continue;
+            }
             let made = staged(self.sampler, 0).and_then(|at| make(&view, at));
             use windows::core::Interface;
             let matches = made.as_ref().and_then(|kept| kept.as_ref())
