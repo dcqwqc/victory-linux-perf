@@ -156,13 +156,45 @@ fn lone(before: &[[i16; 3]], now: &[[i16; 3]], after: &[[i16; 3]]) -> Vec<usize>
 
 /// Frames on their way.
 static WAITING: AtomicU64 = AtomicU64::new(0);
+static SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+fn phase(keep: u8, ahead: bool) -> usize {
+    usize::from(keep.min(2)) + 3 * usize::from(ahead)
+}
+
+fn full_capture() -> bool {
+    static FULL: OnceLock<bool> = OnceLock::new();
+    *FULL.get_or_init(|| std::env::var_os("VICTORY_POP_FULL").is_some_and(|v| v == "1"))
+}
+
+fn full_rgb(rows: &[u8], width: usize, height: usize, pitch: usize, bgra: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(width * height * 3);
+    for row in rows.chunks_exact(pitch).take(height) {
+        for p in row[..width * 4].chunks_exact(4) {
+            out.extend(if bgra { [p[2], p[1], p[0]] } else { [p[0], p[1], p[2]] });
+        }
+    }
+    out
+}
 
 /// Records the read-back of `texture` (in the copy-source state).
 pub(crate) fn take(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, texture: &ID3D12Resource) -> Option<Taken> {
-    if !on() || WAITING.load(Relaxed) > 8 {
+    if !on() {
         return None;
     }
-    let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    if WAITING.load(Relaxed) > 8 {
+        SKIPPED.fetch_add(1, Relaxed);
+        return None;
+    }
+    let desc = unsafe { texture.GetDesc() };
+    let free = {
+        let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+        free.retain(|t| {
+            let f = t.footprint.Footprint;
+            u64::from(f.Width) == desc.Width && f.Height == desc.Height && f.Format == desc.Format
+        });
+        free.pop()
+    };
     let Some(taken) = free else {
         let (buffer, footprint) = crate::capture::read_back(device, list, texture)?;
         return Some(Taken { buffer, footprint });
@@ -201,11 +233,13 @@ pub(crate) fn sent(taken: Taken, flown: u64, frame: u64) {
         flown,
         ms: crate::host::now_ms(),
         causes: crate::descriptor::host::pop_causes(),
-        phase: usize::from(crate::ab::pick("VICTORY_KEEP_SHOWN").unwrap_or(false))
-            + 2 * usize::from(crate::ab::pick("VICTORY_UPLOAD_AHEAD").unwrap_or(false)),
+        phase: phase(crate::descriptor::host::keep_shown(), crate::texture::ahead::on()),
         counts: crate::list::totals(),
     };
-    let _ = to.send(job);
+    if to.send(job).is_err() {
+        WAITING.fetch_sub(1, Relaxed);
+        SKIPPED.fetch_add(1, Relaxed);
+    }
 }
 
 /// What was seen of the frames so far.
@@ -214,6 +248,8 @@ struct Seen {
     frames: u64,
     blips: u64,
     blip_frames: u64,
+    dark_returns: u64,
+    dark_frames: u64,
     steps: u64,
     still: u64,
     lone: u64,
@@ -227,6 +263,7 @@ struct Picture {
     phase: usize,
     counts: [u64; 3],
     rgb: Vec<u8>,
+    full: Option<(u32, u32, Vec<u8>)>,
     half: Vec<[i16; 3]>,
     /// Per block: how much it differs from the frame before.
     changed: Vec<f32>,
@@ -292,6 +329,33 @@ fn small(rows: &[u8], width: usize, height: usize, pitch: usize, bgra: bool) -> 
     out
 }
 
+fn dark_returns(before: &[u8], now: &[u8], after: &[u8]) -> usize {
+    let (one, two, across) = (differ(before, now), differ(now, after), differ(before, after));
+    let blocks = one.len();
+    if one.iter().filter(|&&d| d > CHANGED).count() * 4 > blocks
+        || two.iter().filter(|&&d| d > CHANGED).count() * 4 > blocks {
+        return 0;
+    }
+    let luma = |p: &[u8]| (u32::from(p[0]) * 54 + u32::from(p[1]) * 183 + u32::from(p[2]) * 19) / 256;
+    (0..blocks).filter(|&n| {
+        if one[n] <= CHANGED || two[n] <= CHANGED || across[n] >= STAYED {
+            return false;
+        }
+        let (bx, by) = (n % (WIDE / BLOCK) * BLOCK, n / (WIDE / BLOCK) * BLOCK);
+        let mut dark = 0;
+        for y in by..by + BLOCK {
+            for x in bx..bx + BLOCK {
+                let at = (y * WIDE + x) * 3;
+                let (a, b, c) = (luma(&before[at..]), luma(&now[at..]), luma(&after[at..]));
+                if b <= 24 && a.min(c) >= b + 32 {
+                    dark += 1;
+                }
+            }
+        }
+        dark * 2 >= BLOCK * BLOCK
+    }).count()
+}
+
 fn folder() -> Option<&'static PathBuf> {
     static FOLDER: OnceLock<Option<PathBuf>> = OnceLock::new();
     FOLDER
@@ -309,15 +373,18 @@ fn save(p: &mut Picture) {
     }
     p.saved = true;
     if let Some(folder) = folder() {
-        let png = crate::capture::png(WIDE as u32, HIGH as u32, &p.rgb);
-        let _ = std::fs::write(folder.join(format!("{:07}-f{}.png", p.ms, p.frame)), png);
+        let (width, height, rgb) = p.full.as_ref().map_or((WIDE as u32, HIGH as u32, p.rgb.as_slice()), |(w, h, rgb)| (*w, *h, rgb.as_slice()));
+        let png = crate::capture::png(width, height, rgb);
+        if let Err(e) = std::fs::write(folder.join(format!("{:07}-f{}.png", p.ms, p.frame)), png) {
+            tracing::warn!(error = %e, frame = p.frame, "pop watch capture failed");
+        }
     }
 }
 
 fn watch(from: &mpsc::Receiver<Job>) {
     let all = std::env::var_os("VICTORY_POP_ALL").is_some_and(|v| v == "1");
     let mut last: VecDeque<Picture> = VecDeque::new();
-    let mut seen: [Seen; 4] = Default::default();
+    let mut seen: [Seen; 6] = Default::default();
     let mut told = crate::host::now_ms();
     let mut sets = 0;
     while let Ok(job) = from.recv() {
@@ -328,20 +395,22 @@ fn watch(from: &mpsc::Receiver<Job>) {
         let (rgba, bgra) = (matches!(f.Format.0, 27..=29), matches!(f.Format.0, 87 | 90 | 91));
         let mut data = std::ptr::null_mut();
         // SAFETY: the copy has run; the mapping spans the footprint's rows.
-        let rgb = unsafe {
+        let (rgb, full) = unsafe {
             if !(rgba || bgra) || job.taken.buffer.Map(0, None, Some(&mut data)).is_err() {
                 WAITING.fetch_sub(1, Relaxed);
+                SKIPPED.fetch_add(1, Relaxed);
                 continue;
             }
             let rows = std::slice::from_raw_parts(data.cast::<u8>(), f.RowPitch as usize * f.Height as usize);
             let rgb = small(rows, f.Width as usize, f.Height as usize, f.RowPitch as usize, bgra);
+            let full = full_capture().then(|| (f.Width, f.Height, full_rgb(rows, f.Width as usize, f.Height as usize, f.RowPitch as usize, bgra)));
             job.taken.buffer.Unmap(0, None);
-            rgb
+            (rgb, full)
         };
         FREE.lock().unwrap_or_else(|e| e.into_inner()).push(job.taken);
         WAITING.fetch_sub(1, Relaxed);
         // Frames that follow each other only.
-        if last.back().is_some_and(|p| p.frame + 1 != job.frame) {
+        if last.back().is_some_and(|p| p.frame + 1 != job.frame || p.phase != job.phase) {
             last.clear();
         }
         let changed = last.back().map(|p| differ(&p.rgb, &rgb)).unwrap_or_default();
@@ -363,7 +432,7 @@ fn watch(from: &mpsc::Receiver<Job>) {
                 d[2]
             );
         }
-        last.push_back(Picture { frame, ms, causes, phase, counts, rgb, half, changed, saved: false });
+        last.push_back(Picture { frame, ms, causes, phase, counts, rgb, full, half, changed, saved: false });
         if all && let Some(p) = last.back_mut() {
             save(p);
         }
@@ -376,6 +445,9 @@ fn watch(from: &mpsc::Receiver<Job>) {
             side.frames += 1;
             side.blips += blips as u64;
             side.blip_frames += u64::from(blips > 0);
+            let dark = dark_returns(&before.rgb, &now.rgb, &after.rgb);
+            side.dark_returns += dark as u64;
+            side.dark_frames += u64::from(dark > 0);
             side.still += u64::from(steps.is_some());
             side.steps += steps.unwrap_or(0) as u64;
             let lone = lone(&before.half, &now.half, &after.half);
@@ -384,7 +456,7 @@ fn watch(from: &mpsc::Receiver<Job>) {
             if blips > 0 || lone.len() > 1 || steps.is_some_and(|s| s > 0) {
                 let since: Vec<u64> = now.causes.iter().zip(&first.causes).map(|(a, b)| a.saturating_sub(*b)).collect();
                 tracing::info!(
-                    "pop watch: frame {} at {:.2} s: {blips} blips, {steps:?} steps, lone blocks {lone:?}; in the two frames before it [made null for another texture, kept, neutral, stale] {since:?}",
+                    "pop watch: frame {} at {:.2} s: {blips} blips, {dark} dark returns, {steps:?} steps, lone blocks {lone:?}; in the two frames before it [made null for another texture, kept, neutral, stale] {since:?}",
                     now.frame,
                     now.ms as f64 / 1e3
                 );
@@ -400,16 +472,19 @@ fn watch(from: &mpsc::Receiver<Job>) {
             told = crate::host::now_ms();
             for (n, s) in seen.iter().enumerate().filter(|(_, s)| s.frames > 0) {
                 tracing::info!(
-                    "pop watch, since the start, A/B VICTORY_KEEP_SHOWN {} VICTORY_UPLOAD_AHEAD {}: {} frames, blips in {} of them ({} blocks of 16x16), {} frames whose picture stood still with {} blocks stepped, lone blocks in {} frames ({} blocks)",
-                    n & 1,
-                    n >> 1,
+                    "pop watch, since the start, VICTORY_KEEP_SHOWN {} VICTORY_UPLOAD_AHEAD {}: {} frames, blips in {} of them ({} blocks of 16x16), {} frames whose picture stood still with {} blocks stepped, lone blocks in {} frames ({} blocks); dark returns in {} frames ({} blocks), skipped captures {}",
+                    n % 3,
+                    n / 3,
                     s.frames,
                     s.blip_frames,
                     s.blips,
                     s.still,
                     s.steps,
                     s.lone_frames,
-                    s.lone
+                    s.lone,
+                    s.dark_frames,
+                    s.dark_returns,
+                    SKIPPED.load(Relaxed)
                 );
             }
         }
@@ -458,6 +533,23 @@ mod tests {
         assert!(lone(&half(&a), &half(&b), &half(&c)).is_empty());
         patch(&mut b, 20, 10, 128);
         assert_eq!(lone(&half(&a), &half(&b), &half(&c)), vec![10 * (WIDE / BLOCK) + 20]);
+    }
+
+    #[test]
+    fn dark_returns_are_local_and_transient() {
+        let (a, mut b) = (picture(100), picture(100));
+        patch(&mut b, 3, 4, 0);
+        assert_eq!(dark_returns(&a, &b, &a), 1);
+        assert_eq!(dark_returns(&a, &b, &b), 0);
+        assert_eq!(dark_returns(&a, &picture(0), &a), 0);
+        patch(&mut b, 3, 4, 60);
+        assert_eq!(dark_returns(&a, &b, &a), 0);
+    }
+
+    #[test]
+    fn phases_match_static_values_and_full_capture_preserves_pixels() {
+        assert_eq!([phase(0, false), phase(1, false), phase(2, false), phase(0, true), phase(1, true), phase(2, true)], [0, 1, 2, 3, 4, 5]);
+        assert_eq!(full_rgb(&[1, 2, 3, 255, 4, 5, 6, 255, 0, 0, 0, 0], 2, 1, 12, true), vec![3, 2, 1, 6, 5, 4]);
     }
 
     #[test]
