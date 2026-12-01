@@ -192,7 +192,6 @@ const VEH_ACCEL_ACTION: u32 = 0x5b9f_d4e2; // INPUT_VEH_ACCELERATE
 /// Actions active only while a radial wheel (Weapon / Item / Emote Wheel) is open.
 const RADIAL_SLOT_NEXT: u32 = 0xe71f_89b8; // INPUT_RADIAL_MENU_SLOT_NAV_NEXT
 const RADIAL_SLOT_PREV: u32 = 0x93d6_723f; // INPUT_RADIAL_MENU_SLOT_NAV_PREV
-const SELECT_NEXT_WHEEL: u32 = 0x77e5_6fb3; // INPUT_SELECT_NEXT_WHEEL
 /// Actions that open a radial wheel when held.
 const OPEN_WHEEL_ACTION: u32 = 0xac4b_d4f1; // INPUT_OPEN_WHEEL_MENU (Tab)
 const OPEN_EMOTE_WHEEL: u32 = 0xe2b5_57a3; // INPUT_OPEN_EMOTE_WHEEL
@@ -337,7 +336,6 @@ fn watch_menus(base: usize) {
     let mut veh_ptr = 0usize;
     let mut rad_next_ptr = 0usize;
     let mut rad_prev_ptr = 0usize;
-    let mut rad_tab_ptr = 0usize;
     let mut was_veh = false;
     loop {
         let ramp_running = STEER_RAMP.lock().unwrap_or_else(|p| p.into_inner()).active;
@@ -363,7 +361,6 @@ fn watch_menus(base: usize) {
         let wheel = !menu
             && (action_active(find_action(base, RADIAL_SLOT_NEXT, &mut rad_next_ptr))
                 || action_active(find_action(base, RADIAL_SLOT_PREV, &mut rad_prev_ptr))
-                || action_active(find_action(base, SELECT_NEXT_WHEEL, &mut rad_tab_ptr))
                 || wheel_hold_active(now));
 
         let menu_changed = IN_MENU.swap(menu, Ordering::Relaxed) != menu;

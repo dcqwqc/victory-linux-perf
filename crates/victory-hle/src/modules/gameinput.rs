@@ -945,6 +945,35 @@ impl Steer {
     }
 }
 
+#[cfg(windows)]
+#[derive(Default)]
+struct ScrollKeys {
+    pending: VecDeque<u8>,
+    held: Option<(u8, u64)>,
+}
+
+#[cfg(windows)]
+impl ScrollKeys {
+    fn step(&mut self, now: u64, delta: i32) -> Option<u8> {
+        let vk = if delta > 0 { 0x81 } else { 0x82 };
+        let count = (delta.unsigned_abs() as usize).min(32usize.saturating_sub(self.pending.len()));
+        self.pending.extend(std::iter::repeat_n(vk, count));
+        if let Some((vk, until)) = self.held {
+            if now < until { return Some(vk); }
+            self.held = None;
+            return None;
+        }
+        let vk = self.pending.pop_front()?;
+        self.held = Some((vk, now.saturating_add(55_000)));
+        Some(vk)
+    }
+
+    fn clear(&mut self) {
+        self.pending.clear();
+        self.held = None;
+    }
+}
+
 struct State {
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
@@ -962,7 +991,7 @@ struct State {
     wheel_stick: mouse::WheelStick,
     /// Latched scroll wheel key (0x81 up / 0x82 down) and expiry timestamp (us).
     #[cfg(windows)]
-    wheel_hold: (u8, u64),
+    wheel_hold: ScrollKeys,
     /// Latched map zoom direction (1=RT in / 2=LT out) and expiry timestamp (us).
     #[cfg(windows)]
     zoom_hold: (u8, u64),
@@ -1028,7 +1057,7 @@ impl Hub {
                 #[cfg(windows)]
                 wheel_stick: mouse::WheelStick::default(),
                 #[cfg(windows)]
-                wheel_hold: (0, 0),
+                wheel_hold: ScrollKeys::default(),
                 #[cfg(windows)]
                 zoom_hold: (0, 0),
             }),
@@ -1164,31 +1193,19 @@ impl State {
 
             // Mouse wheel -> native WheelUp/WheelDown (0x81/0x82) outside map,
             // or RT/LT map zoom inside map, latched briefly so 20-30 FPS polls never miss notches.
-            if !in_map {
-                if nm.wheel > 0 {
-                    self.wheel_hold = (0x81, now + WHEEL_HOLD_US);
-                } else if nm.wheel < 0 {
-                    self.wheel_hold = (0x82, now + WHEEL_HOLD_US);
-                }
-                if self.wheel_hold.0 != 0 && now <= self.wheel_hold.1 {
-                    let vk = self.wheel_hold.0;
+            if !in_map && nm.focused {
+                if let Some(vk) = self.wheel_hold.step(now, nm.wheel) {
                     let scan = if vk == 0x81 { 0x69 } else { 0x6a };
                     if !keys.iter().any(|k| k.virtual_key == vk) {
-                        keys.push(KeyState {
-                            scan_code: scan,
-                            virtual_key: vk,
-                            ..Default::default()
-                        });
+                        keys.push(KeyState { scan_code: scan, virtual_key: vk, ..Default::default() });
                     }
-                } else {
-                    self.wheel_hold = (0, 0);
                 }
             } else {
-                self.wheel_hold = (0, 0);
+                self.wheel_hold.clear();
             }
 
             let mut zoom = (0.0f32, 0.0f32);
-            if in_menu && in_map {
+            if in_menu && in_map && nm.focused {
                 if nm.wheel > 0 {
                     self.zoom_hold = (1, now + WHEEL_HOLD_US);
                 } else if nm.wheel < 0 {
@@ -2912,6 +2929,20 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_scroll_notches_each_get_a_press_and_release() {
+        let mut keys = ScrollKeys::default();
+        assert_eq!(keys.step(0, 2), Some(0x81));
+        assert_eq!(keys.step(10_000, -1), Some(0x81));
+        assert_eq!(keys.step(55_000, 0), None);
+        assert_eq!(keys.step(63_000, 0), Some(0x81));
+        assert_eq!(keys.step(118_000, 0), None);
+        assert_eq!(keys.step(126_000, 0), Some(0x82));
+        keys.clear();
+        assert_eq!(keys.step(127_000, 0), None);
     }
 
     #[test]

@@ -248,6 +248,7 @@ impl WheelStick {
 pub(super) struct NativeMouse {
     /// Held mouse buttons bitmask: bit 0=LMB, 1=RMB, 2=MMB, 3=X1, 4=X2.
     pub(super) buttons: u8,
+    pub(super) focused: bool,
     /// Scroll wheel notches since previous poll (+up, -down).
     pub(super) wheel: i32,
     /// Raw integer motion since previous poll (down positive), for menus/wheels.
@@ -512,7 +513,7 @@ fn raw_motion(hwnd: HWND, handle: LPARAM) -> bool {
     const RI_MOUSE_WHEEL: u16 = 0x0400;
     // SAFETY: reading union members of RAWMOUSE from valid WM_INPUT packet.
     let btn_flags = unsafe { mouse.Anonymous.Anonymous.usButtonFlags };
-    if btn_flags & RI_MOUSE_WHEEL != 0 {
+    if !native_input() && btn_flags & RI_MOUSE_WHEEL != 0 {
         let delta = unsafe { mouse.Anonymous.Anonymous.usButtonData } as i16;
         let notches = if delta.abs() >= 120 {
             i32::from(delta / 120)
@@ -554,6 +555,15 @@ pub(in crate::modules) fn window_message(
         wm::WM_INPUT if raw_motion(hwnd, lp) => {
             // SAFETY: raw input handled above; Windows requires foreground input cleanup.
             return Some(unsafe { wm::DefWindowProcW(hwnd, msg, wp, lp) });
+        }
+        wm::WM_MOUSEWHEEL if native_input() => {
+            let mut state = lock(&CAPTURE);
+            if state.window == hwnd as usize && unsafe { wm::GetForegroundWindow() } == hwnd {
+                let delta = ((wp >> 16) as u16) as i16;
+                let notches = i32::from(delta / 120);
+                state.wheel = state.wheel.saturating_add(if notches == 0 { i32::from(delta.signum()) } else { notches });
+                return Some(0);
+            }
         }
         wm::WM_SETFOCUS => acquire(hwnd),
         wm::WM_ACTIVATE if (wp as u16) != wm::WA_INACTIVE as u16 => acquire(hwnd),
@@ -771,6 +781,7 @@ pub(super) fn read_native() -> NativeMouse {
     let stick = state.motion.last_stick;
     NativeMouse {
         buttons,
+        focused: true,
         wheel,
         raw,
         stick,
