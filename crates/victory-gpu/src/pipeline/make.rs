@@ -550,7 +550,12 @@ fn wait(p: &Pending, frame: u64) {
         let mut waited = waited_of.lock().unwrap_or_else(|e| e.into_inner());
         let waited = waited.get_or_insert(Waited { frame, spent: Duration::ZERO, waiting: 0, since: started });
         waited.count(started);
-        if waited.frame != frame {
+        // A thread that read an older frame number gets nothing, rather
+        // than resetting the newer frame's budget to spend again.
+        if frame < waited.frame {
+            return;
+        }
+        if frame > waited.frame {
             waited.frame = frame;
             waited.spent = Duration::ZERO;
         }
