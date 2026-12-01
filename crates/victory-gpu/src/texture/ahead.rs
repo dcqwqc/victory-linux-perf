@@ -13,7 +13,7 @@
 //! it as any texture.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::{Acquire, AcqRel, Relaxed, Release}};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -99,7 +99,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         None
     };
     let copy = crate::resource::host_copy(resource)?;
-    if copy.ahead.load(Relaxed) == PENDING {
+    if copy.ahead.load(Acquire) == PENDING {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
         return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
     }
@@ -119,7 +119,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     {
         return turned_down();
     }
-    if copy.ahead.compare_exchange(NONE, PENDING, Relaxed, Relaxed).is_err() {
+    if copy.ahead.compare_exchange(NONE, PENDING, AcqRel, Acquire).is_err() {
         return turned_down();
     }
     super::PICKING.set(Some(there));
@@ -129,7 +129,9 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         !s.on_demand && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
             && (!super::card::on() || !crate::um::touches_card(s.memory as usize,s.read))
     }) else {
-        copy.ahead.store(LISTED, Relaxed);
+        let _way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        copy.ahead.store(LISTED, Release);
+        LANDED.notify_all();
         return turned_down();
     };
     if super::no_wait() && super::fill_unlocked() {
@@ -150,14 +152,16 @@ pub(crate) fn send(job: &Arc<Job>) {
 /// A list is about to record an upload into `copy`: one on its way here runs
 /// first, and no other is taken after it.
 pub(crate) fn listed(copy: &HostTexture) {
-    if copy.ahead.compare_exchange(NONE, LISTED, Relaxed, Relaxed) != Err(PENDING) {
+    if copy.ahead.compare_exchange(NONE, LISTED, AcqRel, Acquire) != Err(PENDING) {
         return;
     }
     STATS[5].fetch_add(1, Relaxed);
-    let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-    let started = crate::clock::Instant::now();
-    while way.iter().any(|(serial, _)| *serial == copy.serial) && started.elapsed().as_millis() < 1000 {
-        way = LANDED.wait_timeout(way, std::time::Duration::from_millis(50)).unwrap_or_else(|e| e.into_inner()).0;
+    let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    let (_way, _) = LANDED.wait_timeout_while(way, std::time::Duration::from_secs(10), |_| copy.ahead.load(Acquire) == PENDING)
+        .unwrap_or_else(|e| e.into_inner());
+    if copy.ahead.load(Acquire) == PENDING {
+        tracing::error!(serial = copy.serial, "ahead upload still pending; refusing overlapping GPU writes");
+        std::process::abort();
     }
 }
 
@@ -233,7 +237,13 @@ impl Worker {
             }
             value += 1;
             if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
+                tracing::error!(error = %e, "ahead copy failed; refusing to publish unverified textures");
+                std::process::abort();
+            }
+            let completed = unsafe { self.fence.GetCompletedValue() };
+            if !fence_completed(completed, value) {
+                tracing::error!(completed, value, "ahead copy fence not completed; refusing texture publication");
+                std::process::abort();
             }
             finish(jobs);
         }
@@ -289,17 +299,23 @@ impl Job {
     }
 }
 
+fn fence_completed(completed: u64, requested: u64) -> bool {
+    completed != u64::MAX && completed >= requested
+}
+
 /// The jobs' copies have run.
 fn finish(jobs: Vec<Arc<Job>>) {
     for job in &jobs {
         job.staging.uploaded.store(true, Relaxed);
         job.staging.dirty.store(false, Relaxed);
         job.staging.note_held();
-        job.copy.ahead.store(DONE, Relaxed);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        for job in &jobs {
+            job.copy.ahead.store(DONE, Release);
+        }
         way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
         LANDED.notify_all();
     }
@@ -330,7 +346,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
 /// Whether `resource`'s host copy was filled here: no list still brings what
 /// it shows.
 pub(crate) fn there(resource: This) -> bool {
-    crate::resource::made_copy(resource).is_some_and(|copy| copy.ahead.load(Relaxed) == DONE)
+    crate::resource::made_copy(resource).is_some_and(|copy| copy.ahead.load(Acquire) == DONE)
 }
 
 /// The state of [`HostTexture::ahead`] of a new host copy.
@@ -341,6 +357,14 @@ pub(crate) fn fresh() -> AtomicU8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fence_must_prove_completion_and_not_device_removal() {
+        assert!(!fence_completed(4, 5));
+        assert!(fence_completed(5, 5));
+        assert!(fence_completed(6, 5));
+        assert!(!fence_completed(u64::MAX, 5));
+    }
 
     /// The texels of a placed texture arrive by the copy queue, all levels of
     /// them, and what waits for them is called then; a second asking finds the
