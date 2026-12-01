@@ -11,6 +11,9 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{VIEW_TAG, View, view_at};
+
+mod deferred;
+use deferred::Deferred;
 use crate::host::host;
 
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
@@ -208,7 +211,9 @@ pub(crate) struct HostHeap {
     /// table; one a shader picks by a computed index is brought up to date
     /// from here ([`HostHeap::texture_slots_due`]).
     textures: Mutex<TextureQueue>,
-    ahead_events: std::sync::Arc<Mutex<Vec<AheadEvent>>>,
+    ahead_events: Deferred<AheadEvent>,
+    flips: Deferred<Flip>,
+    new_pending: Mutex<std::collections::HashSet<(u32, u64)>>,
     /// Its slots ([`Queued`]).
     queued: std::sync::Arc<Queued>,
     /// Per title slot, the frame (plus one; 0: never) in which a draw last
@@ -328,9 +333,7 @@ struct AheadEvent {
 struct Flip {
     /// The submission to wait for.
     after: u64,
-    /// The heap (its address), the slot, where its record is and which
-    /// record it was.
-    heap: usize,
+    new_pending: bool,
     index: u32,
     handle: u64,
     key: u64,
@@ -372,10 +375,6 @@ pub(crate) fn show_new_later() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SHOW_NEW_LATER").is_none_or(|v| v != "0"))
 }
-
-/// Slots [`show_new_later`] holds back now: heap, slot, record.
-static NEW_PENDING: std::sync::LazyLock<Mutex<std::collections::HashSet<(usize, u32, u64)>>> =
-    std::sync::LazyLock::new(Default::default);
 
 /// Slots held back by [`show_new_later`] since the start.
 pub(crate) static NEW_LATER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -528,8 +527,6 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     Some(texture.clone())
 }
-
-static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
 
 /// Since the start: slots made from their new view after its upload had run,
 /// and those the title had written again by then.
@@ -1959,6 +1956,8 @@ impl HostHeap {
             changed: Slots::new(count as usize),
             textures: Mutex::new(TextureQueue { queued: queued.clone(), ..Default::default() }),
             ahead_events: Default::default(),
+            flips: Default::default(),
+            new_pending: Default::default(),
             queued,
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
@@ -2658,10 +2657,10 @@ impl HostHeap {
         }
         let frame = crate::frame::current();
         let asked = crate::host::now_ms();
-        let events = self.ahead_events.clone();
+        let events = self.ahead_events.sender();
         let copy = job.copy();
         job.then(move |ok| {
-            events.lock().unwrap_or_else(|e| e.into_inner()).push(AheadEvent {
+            events.push(AheadEvent {
                 index, key, asked, frame, copy: ok.then_some(copy),
             });
         });
@@ -2686,19 +2685,19 @@ impl HostHeap {
     }
 
     fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, late: Option<u64>) {
-        let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
+        let key = record_key(handle);
+        let flips = self.flips.sender();
         let asked = crate::host::now_ms();
         list.defer_host(move || {
             let after = crate::host::submissions().0;
-            let flip = Flip { after, heap, index, handle, key, late, asked, expected: None };
-            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+            flips.push(Flip { after, new_pending: false, index, handle, key, late, asked, expected: None });
         });
     }
 
     /// Makes the slots whose new view's upload has run
     /// ([`HostHeap::texture_slot_flip`]); returns how many.
     pub(crate) fn texture_slots_finish_ahead(&self, heap: &super::Heap, frame: u64) {
-        let events = std::mem::take(&mut *self.ahead_events.lock().unwrap_or_else(|e| e.into_inner()));
+        let events = self.ahead_events.take_ready(|_| true);
         for event in events {
             let AheadEvent { index, key, asked, frame: since, copy } = event;
             let _made = self.made.lock(index);
@@ -2706,8 +2705,8 @@ impl HostHeap {
             if self.made.get(index) == Some(key) && self.kept_in(index).is_some() { continue; }
             if let Some(copy) = copy {
                 let after = crate::host::submissions().0;
-                FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(Flip {
-                    after, heap: std::ptr::from_ref(self) as usize, index, handle, key,
+                self.flips.push(Flip {
+                    after, new_pending: false, index, handle, key,
                     late: Some(since), asked, expected: Some(copy),
                 });
             } else {
@@ -2716,31 +2715,19 @@ impl HostHeap {
         }
     }
 
-    pub(crate) fn texture_slots_flip(&self) -> usize {
+    pub(crate) fn texture_slots_flip(&self, heap: &super::Heap) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let finished = crate::host::submissions().1;
-        let ready: Vec<Flip> = {
-            let mut flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-            if flips.is_empty() {
-                return 0;
-            }
-            let own = std::ptr::from_ref(self) as usize;
-            let (ready, wait): (Vec<Flip>, Vec<Flip>) =
-                flips.drain(..).partition(|f| f.after <= finished && f.heap == own);
-            *flips = wait;
-            ready
-        };
-        {
-            let mut pending = NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner());
-            if !pending.is_empty() {
-                for f in &ready {
-                    pending.remove(&(f.heap, f.index, f.key));
-                }
-            }
-        }
+        let ready = self.flips.take_ready(|f| f.after <= finished);
         let mut flipped = 0;
         for f in ready {
             let _made = self.made.lock(f.index);
+            if f.new_pending {
+                self.new_pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&(f.index, f.key));
+            }
+            if heap.handle(f.index) != Some(f.handle) {
+                continue;
+            }
             let Some(shown) = self.made.get(f.index) else {
                 continue;
             };
@@ -3790,8 +3777,7 @@ impl HostHeap {
             {
                 // Asked again (each draw that reads the slot, each pass)
                 // while it waits: nothing more to do.
-                let own = (std::ptr::from_ref(self) as usize, index, key);
-                if !NEW_PENDING.lock().unwrap_or_else(|e| e.into_inner()).insert(own) {
+                if !self.new_pending.lock().unwrap_or_else(|e| e.into_inner()).insert((index, key)) {
                     drop(held);
                     self.unmake_stale(index, stale);
                     return Some(view);
@@ -3812,8 +3798,8 @@ impl HostHeap {
                     self.keep(index, kept);
                 }
                 let late = Some(crate::frame::current());
-                let flip = Flip { after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late, asked: crate::host::now_ms(), expected: None };
-                FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+                let flip = Flip { after, new_pending: true, index, handle, key, late, asked: crate::host::now_ms(), expected: None };
+                self.flips.push(flip);
                 NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 drop(held);
                 self.unmake_stale(index, stale);
