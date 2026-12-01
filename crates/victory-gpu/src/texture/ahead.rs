@@ -284,6 +284,12 @@ impl Worker {
                 finish(jobs, false);
                 continue;
             }
+            for job in &jobs { job.staging.refresh_for_queue(false); }
+            let (mut ready, mut failed): (Vec<_>, Vec<_>) = jobs.drain(..)
+                .partition(|job| job.staging.initialized.get());
+            if !failed.is_empty() { finish(std::mem::take(&mut failed), false); }
+            if ready.is_empty() { continue; }
+            std::mem::swap(&mut jobs, &mut ready);
             let commands = match self.prepare(&jobs) {
                 Ok(commands) => commands,
                 Err(e) => {
@@ -303,9 +309,6 @@ impl Worker {
     }
 
     fn prepare(&self, jobs: &[Arc<Job>]) -> windows::core::Result<ID3D12CommandList> {
-        for job in jobs {
-            job.staging.refresh_for_queue(false);
-        }
         unsafe {
             self.allocator.Reset()?;
             self.list.Reset(&self.allocator, None)?;

@@ -18,6 +18,7 @@
 pub(crate) mod ahead;
 pub(crate) mod action_memory;
 mod card;
+mod upload_ready;
 pub(crate) mod stamps;
 
 use std::collections::HashMap;
@@ -82,6 +83,7 @@ pub(crate) struct Staging {
     /// records `CopyTextureRegion` at submission time (after `refresh()`)
     /// only when `!uploaded || dirty`.
     dirty: std::sync::atomic::AtomicBool,
+    initialized: upload_ready::Ready,
     dirty_levels: std::sync::atomic::AtomicU32,
     uploaded: std::sync::atomic::AtomicBool,
     /// When a list last recorded a use of it (`crate::host::moment`).
@@ -112,6 +114,7 @@ struct Last {
     card_version: Option<u64>,
     card_checked: u64,
     hash: Option<Digest>,
+    complete: bool,
     asked: u64,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
@@ -569,11 +572,20 @@ fn through_copy() -> bool {
 /// Calls `f` with the `size` bytes of title memory at `memory`, read
 /// through the kernel into this thread's read buffer; pages that are not
 /// there read as zeros. The bytes are those a read in place would see.
+#[cfg(test)]
 fn with_title<R>(memory: *const u8, size: usize, f: impl FnOnce(&[u8]) -> R) -> R {
     with_read(size, |read| {
         crate::host::copy_mapped(read.as_mut_ptr(), memory, size, false);
         f(read)
     })
+}
+
+fn read_count(memory: *const u8, bytes: &mut [u8]) -> usize {
+    if crate::host::read_into(memory, bytes) {
+        bytes.len()
+    } else {
+        crate::host::read_there(memory, bytes)
+    }
 }
 
 /// Staging buffers alive (also those only a list still holds) and their
@@ -928,14 +940,12 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
 /// `Some(first_upload)` when the host texture has never been uploaded or the
 /// staging buffer was detiled since the last upload, and `None` when the host
 /// texture already holds the staging buffer's current contents.
+#[cfg(test)]
 fn claim_upload(
     uploaded: &std::sync::atomic::AtomicBool,
     dirty: &std::sync::atomic::AtomicBool,
 ) -> Option<bool> {
-    use std::sync::atomic::Ordering::AcqRel;
-    let was_uploaded = uploaded.swap(true, AcqRel);
-    let was_dirty = dirty.swap(false, AcqRel);
-    (!was_uploaded || was_dirty).then_some(!was_uploaded)
+    upload_ready::claim(uploaded, dirty)
 }
 
 /// A title texture deferred to submission time so `staging.refresh()` runs
@@ -962,7 +972,10 @@ impl PreludeUpload {
     /// list's prelude must record `CopyTextureRegion` into `self.copy.texture`.
     pub(crate) fn finish_refresh(&mut self) -> Option<(bool, u32)> {
         use std::sync::atomic::Ordering::Relaxed;
-        let Some(first_upload) = claim_upload(&self.staging.uploaded, &self.staging.dirty) else {
+        let Some(first_upload) = self.staging.initialized.claim(&self.staging.uploaded, &self.staging.dirty) else {
+            if !self.staging.initialized.get() {
+                crate::descriptor::host::read_short(self.staging.memory as u64);
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);
             return None;
@@ -1313,7 +1326,7 @@ impl Staging {
 
     fn refresh_levels(&self, last: &mut Last, written: &[(usize, u64)], previous: u64) -> Levels {
         use std::sync::atomic::Ordering::Relaxed;
-        if !crate::inplace::texture_versions() || self.on_demand || crate::texstore::on()
+        if !self.initialized.get() || !crate::inplace::texture_versions() || self.on_demand || crate::texstore::on()
             || self.layout.slices != 1 || self.layout.desc.dimension != victory_formats::texture::Dimension::Tex2d
             || self.layout.desc.samples != 1 || self.footprints.len() > 32 || self.read < 4096 { return Levels::Whole; }
         let _mapped = match crate::watch::title_memory_reading_now() {
@@ -1347,6 +1360,7 @@ impl Staging {
         let mut dirty = 0u32;
         let mut bytes = 0;
         let mut cached = None;
+        let mut failed = false;
         with_read(self.read, |tiled| {
             for (i, (&(lo, hi, version, sealed), level)) in parts.iter().zip(&mut last.levels).enumerate() {
                 let first = (start + lo) >> 16;
@@ -1370,8 +1384,8 @@ impl Staging {
                         VERSION_COUNTS[2].fetch_add(1, Relaxed);
                     }
                     if !self.detile_part(tiled, i, &self.footprints[i], self.rows[i], u32::MAX) {
-                        level.hash = None;
-                        continue;
+                        failed = true;
+                        break;
                     }
                     level.hash = Some(hash);
                     dirty |= 1 << i;
@@ -1380,6 +1394,13 @@ impl Staging {
                 level.checked = frame;
             }
         });
+        if failed {
+            self.initialized.set(false);
+            *last = Last::default();
+            crate::descriptor::host::read_short(self.memory as u64);
+            return Levels::Later;
+        }
+        last.complete = false;
         last.hash = if self.footprints.len() == 1 && parts[0].0 == 0 && parts[0].1 == self.read { last.levels[0].hash } else { None };
         last.partial = None;
         last.checked_vram = None;
@@ -1413,7 +1434,10 @@ impl Staging {
     /// The host copy holds what the staging buffer was filled from
     /// ([`unchanged`]).
     fn note_held(&self) {
-        let hash = self.last.lock().unwrap_or_else(|e| e.into_inner()).hash;
+        let hash = {
+            let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+            (self.initialized.get() && last.complete).then_some(last.hash).flatten()
+        };
         *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash));
     }
 
@@ -1456,8 +1480,16 @@ impl Staging {
         let start = self.memory as usize;
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let last = &mut *last;
-        if direct && card::prepare(self,last) { return 0; }
-        if last.card.take().is_some() { *last = Last::default(); }
+        if !self.initialized.get() { *last = Last::default(); }
+        if direct && card::prepare(self,last) {
+            self.initialized.set(true);
+            last.complete = false;
+            return 0;
+        }
+        if last.card.take().is_some() {
+            self.initialized.set(false);
+            *last = Last::default();
+        }
         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
         if alone && last.hash.is_some() {
             return 0;
@@ -1471,8 +1503,17 @@ impl Staging {
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                self.detile(read);
+                let got = read_count(self.memory, read);
+                if got == 0 {
+                    last.asked = 0;
+                    crate::descriptor::host::read_short(self.memory as u64);
+                } else {
+                    self.stage(last, read, None, got == size);
+                    if got != size {
+                        last.asked = 0;
+                        crate::descriptor::host::read_short(self.memory as u64);
+                    }
+                }
             });
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
@@ -1571,17 +1612,18 @@ impl Staging {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                let hash = digest(read);
-                // A read of only zero-filled holes keeps the digest of the
-                // texels already staged (Vertex 26aeded1): it used to replace
-                // it, so the next read that found them detiled them again.
-                if last.hash == Some(hash) || read.iter().all(|&b| b == 0) {
+                let got = read_count(self.memory, read);
+                if got == 0 {
+                    last.asked = 0;
+                    crate::descriptor::host::read_short(self.memory as u64);
                     return false;
                 }
-                last.hash = Some(hash);
-                self.detile(read);
-                true
+                let hash = digest(read);
+                if last.hash == Some(hash) && self.initialized.get() {
+                    last.complete = got == size;
+                    return false;
+                }
+                self.stage(last, read, Some(hash), got == size)
             });
             #[cfg(feature = "diagnostics")]
             if changed {
@@ -1599,18 +1641,25 @@ impl Staging {
         let window = crate::um::lazy::linear(start, size);
         let scattered = window.is_none() && crate::um::lazy::there(start, size).is_some();
         if vram || through_copy() || scattered || (card::on() && crate::um::touches_card(start, size)) {
-            return with_title(self.memory, size, |tiled| {
+            return with_read(size, |tiled| {
+                let got = read_count(self.memory, tiled);
+                if got != size {
+                    last.asked = 0;
+                    crate::descriptor::host::read_short(self.memory as u64);
+                    return got;
+                }
                 let hash = digest(tiled);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-                if last.hash == Some(hash) {
+                if last.hash == Some(hash) && self.initialized.get() {
+                    last.complete = true;
                     return size;
                 }
-                last.hash = Some(hash);
                 if blind { last.checked_vram = None; }
                 found_blind(last);
-                self.detile(tiled);
-                self.keep_whole(tiled);
+                if self.stage(last, tiled, Some(hash), true) {
+                    self.keep_whole(tiled);
+                }
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
                 size
@@ -1625,13 +1674,14 @@ impl Staging {
         let hash = digest(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-        if last.hash == Some(hash) {
+        if last.hash == Some(hash) && self.initialized.get() {
+            last.complete = true;
             return size;
         }
-        last.hash = Some(hash);
         found_blind(last);
-        self.detile(tiled);
-        self.keep_whole(tiled);
+        if self.stage(last, tiled, Some(hash), true) {
+            self.keep_whole(tiled);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
         size
@@ -1651,10 +1701,11 @@ impl Staging {
                 return false;
             }
             let hash = digest(read);
-            if last.hash != Some(hash) {
-                last.hash = Some(hash);
-                self.detile(read);
+            if last.hash != Some(hash) || !self.initialized.get() {
+                if !self.stage(last, read, Some(hash), true) { return false; }
                 self.keep_whole(read);
+            } else {
+                last.complete = true;
             }
             true
         });
@@ -1666,6 +1717,9 @@ impl Staging {
         } else {
             UNLOCKED[1].fetch_add(1, Relaxed);
             last.asked = 0;
+            if !self.initialized.get() {
+                crate::descriptor::host::read_short(self.memory as u64);
+            }
             0
         }
     }
@@ -1692,9 +1746,8 @@ impl Staging {
                 }
                 crate::watch::change_over();
             }
-            if got != 0 {
-                last.hash = Some(digest(read));
-                self.detile(read);
+            if got != 0 && !self.stage(last, read, Some(digest(read)), got == size as u64) {
+                return 0;
             }
             got
         });
@@ -1737,9 +1790,23 @@ impl Staging {
     }
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
-    fn detile(&self, tiled: &[u8]) {
+    fn stage(&self, last: &mut Last, tiled: &[u8], hash: Option<Digest>, complete: bool) -> bool {
+        self.initialized.set(false);
+        if !self.detile(tiled) {
+            *last = Last::default();
+            crate::descriptor::host::read_short(self.memory as u64);
+            return false;
+        }
+        last.hash = hash;
+        last.complete = complete;
+        if complete { last.partial = None; }
         self.dirty_levels.store(u32::MAX, std::sync::atomic::Ordering::Release);
         self.dirty.store(true, std::sync::atomic::Ordering::Release);
+        self.initialized.set(true);
+        true
+    }
+
+    fn detile(&self, tiled: &[u8]) -> bool {
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
         // that gives levels their memory goes by this answer.
@@ -1763,8 +1830,9 @@ impl Staging {
             );
         }
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
-            if !self.detile_part(tiled, i, footprint, rows, held) { return; }
+            if !self.detile_part(tiled, i, footprint, rows, held) { return false; }
         }
+        true
     }
 
     fn detile_part(&self, tiled: &[u8], i: usize, footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, rows: u32, held: u32) -> bool {
@@ -1977,8 +2045,8 @@ pub(crate) fn compare_source(resource: This, first: u32, check: bool) -> (Option
         crate::inplace::observe_texture(memory as usize, (memory as usize).saturating_add(n));
     }
     with_read(size, |read| {
-        let got = crate::host::read_there(memory, read);
-        if got == 0 { return (None, None); }
+        let got = read_count(memory, read);
+        if !upload_ready::full_read(got, size) { return (None, None); }
         let hash = digest(read);
         if hash != held { return (None, None); }
         let print = check_len.filter(|_| got == size).map(|n| {
@@ -2331,6 +2399,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         memory,
         last: Mutex::default(),
         dirty: std::sync::atomic::AtomicBool::new(true),
+        initialized: Default::default(),
         dirty_levels: std::sync::atomic::AtomicU32::new(u32::MAX),
         uploaded: std::sync::atomic::AtomicBool::new(false),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),

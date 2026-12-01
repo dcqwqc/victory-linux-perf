@@ -1,0 +1,80 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Default)]
+pub(super) struct Ready(AtomicBool);
+
+impl Ready {
+    pub(super) fn get(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub(super) fn set(&self, valid: bool) {
+        self.0.store(valid, Ordering::Release);
+    }
+
+    pub(super) fn claim(&self, uploaded: &AtomicBool, dirty: &AtomicBool) -> Option<bool> {
+        if !self.get() { return None; }
+        claim(uploaded, dirty)
+    }
+}
+
+pub(super) fn claim(uploaded: &AtomicBool, dirty: &AtomicBool) -> Option<bool> {
+    let was_uploaded = uploaded.swap(true, Ordering::AcqRel);
+    let was_dirty = dirty.swap(false, Ordering::AcqRel);
+    (!was_uploaded || was_dirty).then_some(!was_uploaded)
+}
+
+pub(super) fn full_read(got: usize, expected: usize) -> bool {
+    expected != 0 && got == expected
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_staging_is_not_initialized() {
+        let ready = Ready::default();
+        assert!(!ready.get());
+        ready.set(true);
+        assert!(ready.get());
+    }
+
+    #[test]
+    fn failed_refresh_invalidates_staging_until_rebuilt() {
+        let ready = Ready::default();
+        ready.set(true);
+        ready.set(false);
+        assert!(!ready.get());
+        ready.set(true);
+        assert!(ready.get());
+    }
+
+    #[test]
+    fn rejected_claim_preserves_pending_upload() {
+        let ready = Ready::default();
+        let uploaded = AtomicBool::new(false);
+        let dirty = AtomicBool::new(true);
+        assert_eq!(ready.claim(&uploaded, &dirty), None);
+        assert!(!uploaded.load(Ordering::Acquire));
+        assert!(dirty.load(Ordering::Acquire));
+        ready.set(true);
+        assert_eq!(ready.claim(&uploaded, &dirty), Some(true));
+        assert_eq!(ready.claim(&uploaded, &dirty), None);
+        ready.set(false);
+        dirty.store(true, Ordering::Release);
+        assert_eq!(ready.claim(&uploaded, &dirty), None);
+        assert!(dirty.load(Ordering::Acquire));
+        ready.set(true);
+        assert_eq!(ready.claim(&uploaded, &dirty), Some(false));
+    }
+
+    #[test]
+    fn zero_filled_holes_are_not_full_source_evidence() {
+        assert!(!full_read(0, 0));
+        assert!(!full_read(0, 4096));
+        assert!(!full_read(4095, 4096));
+        assert!(!full_read(4097, 4096));
+        assert!(full_read(4096, 4096));
+    }
+}
