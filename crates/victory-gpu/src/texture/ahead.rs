@@ -408,8 +408,8 @@ fn finish(jobs: Vec<Arc<Job>>, ok: bool) {
         if ok {
             job.staging.uploaded.store(true, Relaxed);
             job.staging.dirty.store(false, Relaxed);
-            job.staging.note_held(0);
-            job.copy.upload_stamp.ahead_completed();
+            let proof = job.copy.upload_stamp.ahead_completed();
+            job.staging.note_held(proof);
         } else {
             job.staging.uploaded.store(false, Relaxed);
             job.staging.dirty.store(true, Relaxed);

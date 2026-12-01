@@ -327,7 +327,7 @@ struct AheadEvent {
     key: u64,
     asked: u64,
     frame: u64,
-    copy: Option<std::sync::Arc<crate::resource::HostTexture>>,
+    copy: Option<(std::sync::Arc<crate::resource::HostTexture>, crate::texture::UploadProof)>,
 }
 
 struct Flip {
@@ -335,6 +335,7 @@ struct Flip {
     after: u64,
     new_pending: bool,
     needs_upload: bool,
+    proof: Option<crate::texture::UploadProof>,
     index: u32,
     handle: u64,
     key: u64,
@@ -2604,16 +2605,16 @@ impl HostHeap {
     /// when `list`, which holds the upload of what that view shows, has run:
     /// until then it shows what it showed. (Made at once, the frames on the
     /// card read the new view before its levels were filled.)
-    pub(crate) fn texture_slot_flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64, copy: std::sync::Arc<crate::resource::HostTexture>) {
-        self.flip(list, index, handle, key, None, copy);
+    pub(crate) fn texture_slot_flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64, copy: std::sync::Arc<crate::resource::HostTexture>, reused: Option<crate::texture::UploadProof>) {
+        self.flip(list, index, handle, key, None, copy, reused);
     }
 
     /// The same of a slot that shows nothing of the texture the record at
     /// `handle` views, or something else: until then it shows the neutral
     /// texture ([`show_after`]).
-    pub(crate) fn texture_slot_show_after(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64, copy: std::sync::Arc<crate::resource::HostTexture>) {
+    pub(crate) fn texture_slot_show_after(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64, copy: std::sync::Arc<crate::resource::HostTexture>, reused: Option<crate::texture::UploadProof>) {
         if key != 0 && self.show_later(index, handle, Some(key)) {
-            self.flip(list, index, handle, key, Some(crate::frame::current()), copy);
+            self.flip(list, index, handle, key, Some(crate::frame::current()), copy, reused);
         }
     }
 
@@ -2671,7 +2672,7 @@ impl HostHeap {
         let copy = job.copy();
         job.then(move |ok| {
             events.push(AheadEvent {
-                index, key, asked, frame, copy: ok.then_some(copy),
+                index, key, asked, frame, copy: if ok { copy.upload_stamp.proof().filter(|proof| proof.submission == 0).map(|proof| (copy, proof)) } else { None },
             });
         });
     }
@@ -2690,7 +2691,7 @@ impl HostHeap {
             && !crate::texture::ahead::there(resource as crate::object::This)
         {
             if let Some(copy) = list.recorded_texture_copy(resource) {
-                self.texture_slot_show_after(list, index, handle, key, copy);
+                self.texture_slot_show_after(list, index, handle, key, copy, None);
             } else {
                 let frame = crate::frame::current();
                 self.textures.lock().unwrap_or_else(|e| e.into_inner()).changed(index, frame, frame);
@@ -2700,13 +2701,12 @@ impl HostHeap {
         self.mirror(index, handle, true);
     }
 
-    fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64, late: Option<u64>, expected: std::sync::Arc<crate::resource::HostTexture>) {
+    fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64, late: Option<u64>, expected: std::sync::Arc<crate::resource::HostTexture>, reused: Option<crate::texture::UploadProof>) {
         if key == 0 || checked_record_key(handle) != key { return; }
         let flips = self.flips.sender();
         let asked = crate::host::now_ms();
-        list.defer_host(move || {
-            let after = crate::host::submissions().0;
-            flips.push(Flip { after, new_pending: false, needs_upload: true, index, handle, key, late, asked, expected: expected.clone() });
+        list.defer_texture_publication(expected.clone(), reused, move |proof, after| {
+            flips.push(Flip { after, new_pending: false, needs_upload: true, proof, index, handle, key, late, asked, expected: expected.clone() });
         });
     }
 
@@ -2719,10 +2719,10 @@ impl HostHeap {
             let _made = self.made.lock(index);
             let Some(handle) = heap.handle(index).filter(|&handle| key != 0 && checked_record_key(handle) == key) else { continue; };
             if self.made.get(index) == Some(key) && self.kept_in(index).is_some() { continue; }
-            if let Some(copy) = copy {
+            if let Some((copy, proof)) = copy {
                 let after = crate::host::submissions().0;
                 self.flips.push(Flip {
-                    after, new_pending: false, needs_upload: true, index, handle, key,
+                    after, new_pending: false, needs_upload: true, proof: Some(proof), index, handle, key,
                     late: Some(since), asked, expected: copy,
                 });
             } else {
@@ -2792,7 +2792,12 @@ impl HostHeap {
                 self.textures.lock().unwrap_or_else(|e| e.into_inner()).changed(f.index, frame, frame);
                 continue;
             }
-            if f.needs_upload && !f.expected.upload_stamp.completed(finished) {
+            let upload_ready = if f.new_pending {
+                f.expected.upload_stamp.completed(finished)
+            } else {
+                f.proof.is_some_and(|proof| f.expected.upload_stamp.matches(proof, finished))
+            };
+            if f.needs_upload && !upload_ready {
                 let frame = crate::frame::current();
                 self.textures.lock().unwrap_or_else(|e| e.into_inner()).changed(f.index, frame, frame + 1);
                 if f.new_pending { self.flips.push(f); }
@@ -3832,7 +3837,7 @@ impl HostHeap {
                     self.keep(index, kept);
                 }
                 let late = Some(crate::frame::current());
-                let flip = Flip { after, new_pending: true, needs_upload, index, handle, key, late, asked: crate::host::now_ms(), expected: copy };
+                let flip = Flip { after, new_pending: true, needs_upload, proof: None, index, handle, key, late, asked: crate::host::now_ms(), expected: copy };
                 self.flips.push(flip);
                 NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 drop(held);

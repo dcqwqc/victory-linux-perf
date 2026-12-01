@@ -1,4 +1,5 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Default)]
 pub(super) struct Ready(AtomicBool);
@@ -32,31 +33,43 @@ pub(super) fn usable_read(got: usize, bytes: &[u8], initialized: bool) -> bool {
     full_read(got, bytes.len()) || (got > 0 && got < bytes.len() && (!initialized || bytes.iter().any(|&b| b != 0)))
 }
 
-pub(crate) struct UploadStamp(AtomicU64);
-
-impl Default for UploadStamp {
-    fn default() -> Self {
-        Self(AtomicU64::new(u64::MAX))
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UploadProof {
+    pub(crate) submission: u64,
+    generation: u64,
 }
 
+#[derive(Default)]
+pub(crate) struct UploadStamp(Mutex<Option<UploadProof>>);
+
 impl UploadStamp {
-    pub(crate) fn submitted(&self, submission: u64) {
-        assert!(submission != 0 && submission != u64::MAX);
-        self.0.store(submission, Ordering::Release);
+    fn issue(&self, submission: u64) -> UploadProof {
+        let mut current = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = current.map_or(1, |proof| proof.generation.checked_add(1).expect("upload generation exhausted"));
+        let proof = UploadProof { submission, generation };
+        *current = Some(proof);
+        proof
     }
 
-    pub(crate) fn ahead_completed(&self) {
-        self.0.store(0, Ordering::Release);
+    pub(crate) fn submitted(&self, submission: u64) -> UploadProof {
+        assert!(submission != 0 && submission != u64::MAX);
+        self.issue(submission)
+    }
+
+    pub(crate) fn ahead_completed(&self) -> UploadProof {
+        self.issue(0)
+    }
+
+    pub(crate) fn proof(&self) -> Option<UploadProof> {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub(crate) fn completed(&self, finished: u64) -> bool {
-        let submission = self.0.load(Ordering::Acquire);
-        submission != u64::MAX && submission <= finished
+        self.proof().is_some_and(|proof| proof.submission <= finished)
     }
 
-    pub(crate) fn matches(&self, submission: u64, finished: u64) -> bool {
-        submission != u64::MAX && submission <= finished && self.0.load(Ordering::Acquire) == submission
+    pub(crate) fn matches(&self, proof: UploadProof, finished: u64) -> bool {
+        proof.submission <= finished && self.proof() == Some(proof)
     }
 }
 
@@ -136,12 +149,22 @@ mod tests {
     #[test]
     fn hold_proof_must_match_exact_upload_submission() {
         let stamp = UploadStamp::default();
-        stamp.submitted(4);
-        assert!(stamp.matches(4, 4));
-        stamp.submitted(5);
-        assert!(!stamp.matches(4, 5));
-        assert!(!stamp.matches(5, 4));
-        assert!(stamp.matches(5, 5));
+        let first = stamp.submitted(4);
+        assert!(stamp.matches(first, 4));
+        let next = stamp.submitted(5);
+        assert!(!stamp.matches(first, 5));
+        assert!(!stamp.matches(next, 4));
+        assert!(stamp.matches(next, 5));
+    }
+
+    #[test]
+    fn multiple_uploads_in_one_submission_have_distinct_proofs() {
+        let stamp = UploadStamp::default();
+        let first = stamp.submitted(12);
+        let next = stamp.submitted(12);
+        assert_ne!(first, next);
+        assert!(!stamp.matches(first, 12));
+        assert!(stamp.matches(next, 12));
     }
 
     #[test]

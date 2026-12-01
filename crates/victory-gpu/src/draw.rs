@@ -3688,14 +3688,14 @@ impl State {
                 let check = crate::texture::snapshot_checks() && partly.is_none() && heap_recheck();
                 phase(&mut measure, 4, || crate::texture::compare_source(resource, first, check))
             };
-            if let Some(copy) = same {
+            if let Some((copy, proof)) = same {
                 if changed.is_some() { crate::texture::action_memory::add(3,1); }
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
                 if let Some(handle) = heap.handle(index) {
                     if shows_other {
-                        host.texture_slot_flip(list, index, handle, view_key, copy);
+                        host.texture_slot_flip(list, index, handle, view_key, copy, Some(proof));
                     } else if late {
-                        host.texture_slot_show_after(list, index, handle, view_key, copy);
+                        host.texture_slot_show_after(list, index, handle, view_key, copy, Some(proof));
                     }
                 }
                 let again = partly.map(|mapped| (frame + 1, mapped));
@@ -3767,9 +3767,9 @@ impl State {
                     continue;
                 };
                 if shows_other {
-                    phase(&mut measure,7,|| host.texture_slot_flip(list, index, handle, view_key, copy));
+                    phase(&mut measure,7,|| host.texture_slot_flip(list, index, handle, view_key, copy, None));
                 } else {
-                    host.texture_slot_show_after(list, index, handle, view_key, copy);
+                    host.texture_slot_show_after(list, index, handle, view_key, copy, None);
                 }
             }
             #[cfg(feature = "diagnostics")]

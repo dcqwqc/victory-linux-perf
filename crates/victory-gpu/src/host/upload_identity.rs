@@ -25,9 +25,35 @@ impl<T> UploadIdentities<T> {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Prepared(HashMap<u64, bool>);
+
+impl Prepared {
+    pub(super) fn note(&mut self, serial: u64, valid: bool) {
+        self.0.entry(serial).and_modify(|previous| *previous &= valid).or_insert(valid);
+    }
+
+    pub(super) fn permits(&self, serial: u64) -> bool {
+        self.0.get(&serial) == Some(&true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_refresh_cannot_authorize_publication_with_old_receipt() {
+        let mut prepared = Prepared::default();
+        assert!(!prepared.permits(1));
+        prepared.note(1, true);
+        assert!(prepared.permits(1));
+        prepared.note(1, false);
+        prepared.note(1, true);
+        assert!(!prepared.permits(1));
+        prepared.note(2, true);
+        assert!(prepared.permits(2));
+    }
 
     #[test]
     fn exact_recorded_copy_is_returned_and_held() {

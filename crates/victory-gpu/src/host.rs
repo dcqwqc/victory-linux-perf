@@ -2489,6 +2489,7 @@ struct Deferred {
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize>,
     texture_uploads: upload_identity::UploadIdentities<crate::resource::HostTexture>,
+    texture_publications: Vec<(std::sync::Arc<crate::resource::HostTexture>, Option<crate::texture::UploadProof>, Box<dyn Fn(Option<crate::texture::UploadProof>, u64) + Send>)>,
     texture_aliases: std::collections::HashMap<usize, usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
@@ -6218,7 +6219,7 @@ impl Host {
         stage.next("submit: the lists' steps");
         #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
         for (_run, list) in runs.iter().enumerate() {
-            let uploads = list.run_deferred(&mut batch, &air, this_submission, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+            let (uploads, prepared) = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
             if let Some(prelude) = list.prelude(&uploads, this_submission) {
                 #[cfg(feature = "diagnostics")]
@@ -6233,6 +6234,7 @@ impl Host {
                     _ => crate::copystat::Timed::Title(_run),
                 },
             ));
+            list.finish_texture_publications(this_submission, &prepared);
             lists.push(list.list.cast().ok());
         }
         batch.fill();
@@ -7487,7 +7489,7 @@ impl HostList {
         }
         let commands = list.cast().unwrap_or_else(|e| fail(format_args!("a recorded state prelude could not be submitted ({e})")));
         for (upload, _) in uploads {
-            upload.copy.upload_stamp.submitted(submission);
+            upload.mark_recorded(submission);
         }
         Some(commands)
     }
@@ -8129,6 +8131,27 @@ impl HostList {
         self.deferred().texture_uploads.get(resource)
     }
 
+    pub(crate) fn defer_texture_publication(
+        &self,
+        expected: std::sync::Arc<crate::resource::HostTexture>,
+        reused: Option<crate::texture::UploadProof>,
+        work: impl Fn(Option<crate::texture::UploadProof>, u64) + Send + 'static,
+    ) {
+        self.deferred().texture_publications.push((expected, reused, Box::new(work)));
+    }
+
+    fn finish_texture_publications(&self, submission: u64, prepared: &upload_identity::Prepared) {
+        let deferred = self.deferred();
+        for (copy, reused, work) in &deferred.texture_publications {
+            let proof = copy.upload_stamp.proof();
+            let proof = proof.filter(|proof| match reused {
+                Some(reused) => proof == reused,
+                None => prepared.permits(copy.serial),
+            });
+            work(proof, submission);
+        }
+    }
+
     /// Runs the list's submission-time steps; refreshes go into `batch`
     /// (the title's big buffers, a 174 MB one among them, are read by most
     /// lists of a submission, through many ranges). Copies and fills that
@@ -8140,9 +8163,8 @@ impl HostList {
         &self,
         batch: &mut Batch,
         air: &[(usize, usize)],
-        submission: u64,
         taken: impl Fn(usize) -> bool,
-    ) -> Vec<(crate::texture::PreludeUpload, (bool, u32))> {
+    ) -> (Vec<(crate::texture::PreludeUpload, (bool, u32))>, upload_identity::Prepared) {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
         // The time and the bytes of the copies and fills, some 13,000 a
@@ -8152,6 +8174,7 @@ impl HostList {
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
         let mut textures: Vec<crate::texture::PreludeUpload> = Vec::new();
         let d = self.deferred();
+        let has_publications = !d.texture_publications.is_empty();
         let cpu = d.closed_front.as_ref().filter(|f| f.length == d.copies.len()).map(|f| f.cpu.as_slice());
         for n in 0..cpu.map_or(d.copies.len(), |v| v.len()) {
             let i = cpu.map_or(n, |v| v[n]);
@@ -8299,12 +8322,17 @@ impl HostList {
         // buffer changed so `self.prelude` uploads them on this exact submission.
         batch.refresh_textures();
         let mut uploads = Vec::new();
+        let mut prepared = upload_identity::Prepared::default();
         for mut upload in textures {
-            if let Some(first_upload) = upload.finish_refresh(submission) {
+            let claimed = upload.finish_refresh();
+            if has_publications {
+                prepared.note(upload.copy.serial, upload.publication_ready());
+            }
+            if let Some(first_upload) = claimed {
                 uploads.push((upload, first_upload));
             }
         }
-        uploads
+        (uploads, prepared)
     }
 }
 

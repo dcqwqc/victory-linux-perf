@@ -1226,7 +1226,7 @@ pub(crate) struct HostTexture {
 /// What a host copy was filled with last: the first level of it and the
 /// hash of the title memory it was read from.
 #[cfg(windows)]
-pub(crate) type Holds = std::sync::Mutex<Option<(u32, crate::texture::Digest, u64)>>;
+pub(crate) type Holds = std::sync::Mutex<Option<(u32, crate::texture::Digest, crate::texture::UploadProof)>>;
 
 /// [`HostTexture::serial`] of the last one made.
 #[cfg(windows)]

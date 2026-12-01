@@ -19,7 +19,7 @@ pub(crate) mod ahead;
 pub(crate) mod action_memory;
 mod card;
 mod upload_ready;
-pub(crate) use upload_ready::UploadStamp;
+pub(crate) use upload_ready::{UploadProof, UploadStamp};
 pub(crate) mod stamps;
 
 use std::collections::HashMap;
@@ -116,6 +116,7 @@ struct Last {
     card_checked: u64,
     hash: Option<Digest>,
     complete: bool,
+    publishable: bool,
     asked: u64,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
@@ -963,6 +964,18 @@ pub(crate) struct PreludeUpload {
 impl PreludeUpload {
     pub(crate) fn resource_key(&self) -> usize { self.resource }
 
+    pub(crate) fn publication_ready(&self) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        let last = self.staging.last.lock().unwrap_or_else(|e| e.into_inner());
+        last.publishable && self.staging.initialized.get()
+            && self.staging.uploaded.load(Acquire) && !self.staging.dirty.load(Acquire)
+    }
+
+    pub(crate) fn mark_recorded(&self, submission: u64) {
+        let proof = self.copy.upload_stamp.submitted(submission);
+        if self.on_demand.is_none() { self.staging.note_held(proof); }
+    }
+
     /// The title memory the texture is read from: address and bytes.
     pub(crate) fn memory(&self) -> (usize, usize) {
         self.staging.memory()
@@ -971,7 +984,7 @@ impl PreludeUpload {
     /// Called on the submitting thread after `self.staging.refresh()` has
     /// completed for this submission. Returns `Some(first_upload)` when the
     /// list's prelude must record `CopyTextureRegion` into `self.copy.texture`.
-    pub(crate) fn finish_refresh(&mut self, submission: u64) -> Option<(bool, u32)> {
+    pub(crate) fn finish_refresh(&mut self) -> Option<(bool, u32)> {
         use std::sync::atomic::Ordering::Relaxed;
         let Some(first_upload) = self.staging.initialized.claim(&self.staging.uploaded, &self.staging.dirty) else {
             if !self.staging.initialized.get() {
@@ -1006,8 +1019,6 @@ impl PreludeUpload {
             if waiting {
                 crate::descriptor::host::levels_waiting(self.staging.memory as u64);
             }
-        } else {
-            self.staging.note_held(submission);
         }
         let levels = self.staging.dirty_levels.swap(0, std::sync::atomic::Ordering::AcqRel);
         Some((first_upload, if first_upload || self.staging.on_demand || levels == 0 { u32::MAX } else { levels }))
@@ -1437,10 +1448,10 @@ impl Staging {
 
     /// The host copy holds what the staging buffer was filled from
     /// ([`unchanged`]).
-    fn note_held(&self, after: u64) {
+    fn note_held(&self, after: UploadProof) {
         let hash = {
             let last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-            (self.initialized.get() && last.complete).then_some(last.hash).flatten()
+            (self.initialized.get() && last.complete && last.publishable).then_some(last.hash).flatten()
         };
         *self.holds.lock().unwrap_or_else(|e| e.into_inner()) = hash.map(|hash| (self.first, hash, after));
     }
@@ -1487,6 +1498,7 @@ impl Staging {
         if !self.initialized.get() { *last = Last::default(); }
         if direct && card::prepare(self,last) {
             self.initialized.set(true);
+            last.publishable = true;
             last.complete = false;
             return 0;
         }
@@ -1509,6 +1521,7 @@ impl Staging {
             with_read(size, |read| {
                 let got = read_count(self.memory, read);
                 if !upload_ready::usable_read(got, read, self.initialized.get()) {
+                    last.publishable = false;
                     last.asked = 0;
                     crate::descriptor::host::read_short(self.memory as u64);
                 } else {
@@ -1544,10 +1557,14 @@ impl Staging {
             const HASH_EVERY: u64 = 8;
             match self.refresh_levels(last, &written, last.asked) {
                 Levels::Done(bytes) => {
+                    last.publishable = true;
                     last.asked = now;
                     return bytes;
                 }
-                Levels::Later => return 0,
+                Levels::Later => {
+                    last.publishable = false;
+                    return 0;
+                }
                 Levels::Whole => {}
             }
             if !last.levels.is_empty() { *last = Last::default(); }
@@ -1618,12 +1635,14 @@ impl Staging {
             let changed = with_read(size, |read| {
                 let got = read_count(self.memory, read);
                 if !upload_ready::usable_read(got, read, self.initialized.get()) {
+                    last.publishable = false;
                     last.asked = 0;
                     crate::descriptor::host::read_short(self.memory as u64);
                     return false;
                 }
                 let hash = digest(read);
                 if last.hash == Some(hash) && self.initialized.get() {
+                    last.publishable = true;
                     last.complete = got == size;
                     return false;
                 }
@@ -1648,6 +1667,7 @@ impl Staging {
             return with_read(size, |tiled| {
                 let got = read_count(self.memory, tiled);
                 if got != size {
+                    last.publishable = false;
                     last.asked = 0;
                     crate::descriptor::host::read_short(self.memory as u64);
                     return got;
@@ -1656,6 +1676,7 @@ impl Staging {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
                 if last.hash == Some(hash) && self.initialized.get() {
+                    last.publishable = true;
                     last.complete = true;
                     return size;
                 }
@@ -1679,6 +1700,7 @@ impl Staging {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
         if last.hash == Some(hash) && self.initialized.get() {
+            last.publishable = true;
             last.complete = true;
             return size;
         }
@@ -1709,6 +1731,7 @@ impl Staging {
                 if !self.stage(last, read, Some(hash), true) { return false; }
                 self.keep_whole(read);
             } else {
+                last.publishable = true;
                 last.complete = true;
             }
             true
@@ -1720,6 +1743,7 @@ impl Staging {
             self.fill(last, size)
         } else {
             UNLOCKED[1].fetch_add(1, Relaxed);
+            last.publishable = false;
             last.asked = 0;
             if !self.initialized.get() {
                 crate::descriptor::host::read_short(self.memory as u64);
@@ -1757,6 +1781,7 @@ impl Staging {
         last.partial = Some(crate::frame::current());
         UNLOCKED[2].fetch_add(1, Relaxed);
         if !accepted || got < there.max(self.expected.load(Relaxed)) {
+            if !accepted { last.publishable = false; }
             UNLOCKED[3].fetch_add(1, Relaxed);
             last.asked = 0;
             crate::descriptor::host::read_short(start);
@@ -1802,6 +1827,7 @@ impl Staging {
         }
         last.hash = hash;
         last.complete = complete;
+        last.publishable = true;
         if complete { last.partial = None; }
         self.dirty_levels.store(u32::MAX, std::sync::atomic::Ordering::Release);
         self.dirty.store(true, std::sync::atomic::Ordering::Release);
@@ -2017,7 +2043,7 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
 
 pub(crate) type SourcePrint = ((u64, u64), (u64, bool));
 
-pub(crate) fn compare_source(resource: This, first: u32, check: bool) -> (Option<Arc<crate::resource::HostTexture>>, Option<SourcePrint>) {
+pub(crate) fn compare_source(resource: This, first: u32, check: bool) -> (Option<(Arc<crate::resource::HostTexture>, UploadProof)>, Option<SourcePrint>) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SAME").is_none_or(|v| v != "0")) {
         return (None, None);
@@ -2063,7 +2089,7 @@ pub(crate) fn compare_source(resource: This, first: u32, check: bool) -> (Option
         let print = check_len.filter(|_| got == size).map(|n| {
             ((memory as u64, n as u64), snapshot_print(&read[..n], (n == size).then_some(hash)))
         });
-        (Some(copy.clone()), print)
+        (Some((copy.clone(), after)), print)
     })
 }
 
