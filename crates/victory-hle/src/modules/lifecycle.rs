@@ -350,6 +350,13 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == wm::WM_MOUSEWHEEL
+        && unsafe { wm::GetForegroundWindow() == hwnd }
+    {
+        super::gameinput::pc_scroll((wparam >> 16) as i16);
+    } else if message == wm::WM_KILLFOCUS {
+        super::gameinput::clear_pc_scroll();
+    }
     if let Some(result) = super::gameinput::mouse::window_message(hwnd, message, wparam, lparam) {
         return result;
     }

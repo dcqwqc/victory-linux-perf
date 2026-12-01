@@ -23,7 +23,10 @@ Run the generator manually with:
 Set VICTORY_NATIVE_INPUT=1 for the default native action bindings,
 VICTORY_KBM_PC=1 for the PC stand-in table, or neither for keyboard-only
 fallback. The PC glyphs represent fixed default bindings, not context-dependent
-actions or live custom remapping. VICTORY_PC_GLYPHS and VICTORY_PS_GLYPHS can
+actions or live custom remapping. In the PC stand-in layout, the scroll wheel
+also drives D-pad up/down; the arrow keys still work. The L-stick press glyph
+shows Ctrl, and the B glyph shows R. Contextual actions that share one Xbox
+button glyph cannot be distinguished by the fixed movie alone. VICTORY_PC_GLYPHS and VICTORY_PS_GLYPHS can
 point to explicit movie files. Custom PNG sets can be passed via --pc-glyphs.
 The builder preserves unstamped user movies.
 

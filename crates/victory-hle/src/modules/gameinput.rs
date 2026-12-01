@@ -137,6 +137,41 @@ pub(crate) fn mouse_look_available() -> bool {
 }
 
 #[cfg(windows)]
+static SCROLL_PULSE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(any(windows, test))]
+fn scroll_pulse(delta: i16, timestamp: u64) -> u64 {
+    if delta == 0 {
+        return 0;
+    }
+    ((timestamp + 80_000) << 2) | if delta > 0 { 1 } else { 2 }
+}
+
+#[cfg(any(windows, test))]
+fn scroll_buttons(pulse: u64, timestamp: u64) -> u32 {
+    if pulse >> 2 <= timestamp {
+        return 0;
+    }
+    match pulse & 3 {
+        1 => UP,
+        2 => DOWN,
+        _ => 0,
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn pc_scroll(delta: i16) {
+    if delta != 0 && mouse_look_available() {
+        SCROLL_PULSE.store(scroll_pulse(delta, now()), Ordering::Release);
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn clear_pc_scroll() {
+    SCROLL_PULSE.store(0, Ordering::Release);
+}
+
+#[cfg(windows)]
 static CLIP_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(windows)]
@@ -2168,10 +2203,12 @@ mod host {
 
         fn mouse_pad(&mut self, active: bool) -> PadState {
             if super::mouse::enabled() || !pc_kbm() || !active {
+                super::clear_pc_scroll();
                 self.disarm_mouse(foreground_window(), "stand-in inactive");
                 return PadState::default();
             }
             let Some(hwnd) = foreground_window() else {
+                super::clear_pc_scroll();
                 self.disarm_mouse(None, "focus lost");
                 return PadState::default();
             };
@@ -2292,6 +2329,14 @@ mod host {
             }
             if mmb {
                 pad.buttons |= RIGHT_STICK; // MMB: Look behind / Special (R3)
+            }
+            if self.mouse_locked || in_client {
+                pad.buttons |= super::scroll_buttons(
+                    super::SCROLL_PULSE.load(Ordering::Acquire),
+                    super::now(),
+                );
+            } else {
+                super::clear_pc_scroll();
             }
             pad
         }
@@ -2867,6 +2912,19 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    #[test]
+    fn pc_scroll_pulses_dpad_and_expires() {
+        assert_eq!(scroll_buttons(0, 0), 0);
+        let up = scroll_pulse(120, 10_000);
+        assert_eq!(scroll_buttons(up, 10_000), UP);
+        assert_eq!(scroll_buttons(up, 89_999), UP);
+        assert_eq!(scroll_buttons(up, 90_000), 0);
+        let down = scroll_pulse(-120, 20_000);
+        assert_eq!(scroll_buttons(down, 20_000), DOWN);
+        assert_eq!(scroll_buttons(down, 100_000), 0);
+        assert_eq!(scroll_pulse(0, 10_000), 0);
     }
 
     #[test]
