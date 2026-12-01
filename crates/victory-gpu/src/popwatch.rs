@@ -167,10 +167,18 @@ fn full_capture() -> bool {
     *FULL.get_or_init(|| std::env::var_os("VICTORY_POP_FULL").is_some_and(|v| v == "1"))
 }
 
+fn readable_bytes(width: usize, height: usize, pitch: usize, capacity: u64) -> Option<usize> {
+    let row = width.checked_mul(4)?;
+    if width == 0 || height == 0 || row > pitch { return None; }
+    let bytes = height.checked_sub(1)?.checked_mul(pitch)?.checked_add(row)?;
+    (bytes as u64 <= capacity).then_some(bytes)
+}
+
 fn full_rgb(rows: &[u8], width: usize, height: usize, pitch: usize, bgra: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(width * height * 3);
-    for row in rows.chunks_exact(pitch).take(height) {
-        for p in row[..width * 4].chunks_exact(4) {
+    for y in 0..height {
+        let start = y * pitch;
+        for p in rows[start..start + width * 4].chunks_exact(4) {
             out.extend(if bgra { [p[2], p[1], p[0]] } else { [p[0], p[1], p[2]] });
         }
     }
@@ -196,7 +204,10 @@ pub(crate) fn take(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, text
         free.pop()
     };
     let Some(taken) = free else {
-        let (buffer, footprint) = crate::capture::read_back(device, list, texture)?;
+        let Some((buffer, footprint)) = crate::capture::read_back(device, list, texture) else {
+            SKIPPED.fetch_add(1, Relaxed);
+            return None;
+        };
         return Some(Taken { buffer, footprint });
     };
     let to = D3D12_TEXTURE_COPY_LOCATION {
@@ -224,6 +235,7 @@ pub(crate) fn sent(taken: Taken, flown: u64, frame: u64) {
         let (to, from) = mpsc::channel::<Job>();
         std::thread::Builder::new().name("pop watch".into()).spawn(move || watch(&from)).ok().map(|_| to)
     }) else {
+        SKIPPED.fetch_add(1, Relaxed);
         return;
     };
     WAITING.fetch_add(1, Relaxed);
@@ -393,15 +405,28 @@ fn watch(from: &mpsc::Receiver<Job>) {
         }
         let f = job.taken.footprint.Footprint;
         let (rgba, bgra) = (matches!(f.Format.0, 27..=29), matches!(f.Format.0, 87 | 90 | 91));
+        let capacity = unsafe { job.taken.buffer.GetDesc() }.Width;
+        let needed = readable_bytes(f.Width as usize, f.Height as usize, f.RowPitch as usize, capacity);
         let mut data = std::ptr::null_mut();
         // SAFETY: the copy has run; the mapping spans the footprint's rows.
         let (rgb, full) = unsafe {
-            if !(rgba || bgra) || job.taken.buffer.Map(0, None, Some(&mut data)).is_err() {
+            let Some(needed) = needed.filter(|_| rgba || bgra) else {
+                WAITING.fetch_sub(1, Relaxed);
+                SKIPPED.fetch_add(1, Relaxed);
+                continue;
+            };
+            if job.taken.buffer.Map(0, None, Some(&mut data)).is_err() {
                 WAITING.fetch_sub(1, Relaxed);
                 SKIPPED.fetch_add(1, Relaxed);
                 continue;
             }
-            let rows = std::slice::from_raw_parts(data.cast::<u8>(), f.RowPitch as usize * f.Height as usize);
+            if data.is_null() {
+                job.taken.buffer.Unmap(0, None);
+                WAITING.fetch_sub(1, Relaxed);
+                SKIPPED.fetch_add(1, Relaxed);
+                continue;
+            }
+            let rows = std::slice::from_raw_parts(data.cast::<u8>(), needed);
             let rgb = small(rows, f.Width as usize, f.Height as usize, f.RowPitch as usize, bgra);
             let full = full_capture().then(|| (f.Width, f.Height, full_rgb(rows, f.Width as usize, f.Height as usize, f.RowPitch as usize, bgra)));
             job.taken.buffer.Unmap(0, None);
@@ -544,6 +569,17 @@ mod tests {
         assert_eq!(dark_returns(&a, &picture(0), &a), 0);
         patch(&mut b, 3, 4, 60);
         assert_eq!(dark_returns(&a, &b, &a), 0);
+    }
+
+    #[test]
+    fn readback_only_requires_the_last_rows_actual_pixels() {
+        assert_eq!(readable_bytes(2, 2, 12, 20), Some(20));
+        assert_eq!(readable_bytes(2, 2, 12, 19), None);
+        assert_eq!(readable_bytes(2, 2, 7, 20), None);
+        assert_eq!(readable_bytes(0, 2, 12, 20), None);
+        assert_eq!(readable_bytes(usize::MAX, 1, 12, u64::MAX), None);
+        let rows = [1, 2, 3, 255, 4, 5, 6, 255, 0, 0, 0, 0, 7, 8, 9, 255, 10, 11, 12, 255];
+        assert_eq!(full_rgb(&rows, 2, 2, 12, false), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
     }
 
     #[test]
