@@ -38,9 +38,30 @@ impl<T> Sender<T> {
     }
 }
 
+pub(super) fn decode_key(bytes: [u8; 12], view_tag: u32) -> u64 {
+    let [tag, index, generation] = std::array::from_fn(|i| {
+        u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
+    });
+    if tag == view_tag { u64::from(generation) << 32 | u64::from(index) } else { 0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checked_record_keeps_index_and_generation() {
+        let record = |tag: u32, index: u32, generation: u32| {
+            let mut bytes = [0; 12];
+            bytes[..4].copy_from_slice(&tag.to_le_bytes());
+            bytes[4..8].copy_from_slice(&index.to_le_bytes());
+            bytes[8..].copy_from_slice(&generation.to_le_bytes());
+            bytes
+        };
+        assert_eq!(decode_key(record(8, 12, 4), 8), (4u64 << 32) | 12);
+        assert_ne!(decode_key(record(8, 12, 5), 8), decode_key(record(8, 12, 4), 8));
+        assert_eq!(decode_key(record(9, 12, 4), 8), 0);
+    }
 
     #[test]
     fn destroyed_heap_sender_cannot_publish_into_replacement() {

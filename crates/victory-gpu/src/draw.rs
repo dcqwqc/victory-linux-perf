@@ -3697,7 +3697,7 @@ impl State {
                 // Its bytes are in, or on the way there in a list before.
                 if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
                     if let Some(handle) = heap.handle(index) {
-                        host.texture_slot_show_after(list, index, handle);
+                        host.texture_slot_show_after(list, index, handle, view_key);
                     }
                 } else {
                     at_once();
@@ -3766,10 +3766,10 @@ impl State {
                 note(Kind::Noticed, away);
             }
             if shows_other && let Some(handle) = heap.handle(index) {
-                phase(&mut measure,7,|| host.texture_slot_flip(list, index, handle));
+                phase(&mut measure,7,|| host.texture_slot_flip(list, index, handle, view_key));
             }
             if late && let Some(handle) = heap.handle(index) {
-                host.texture_slot_show_after(list, index, handle);
+                host.texture_slot_show_after(list, index, handle, view_key);
             }
             #[cfg(feature = "diagnostics")]
             if crate::book::on()

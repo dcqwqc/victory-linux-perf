@@ -539,6 +539,12 @@ fn record_key(handle: u64) -> u64 {
     if tag == VIEW_TAG { u64::from(generation) << 32 | u64::from(i) } else { 0 }
 }
 
+fn checked_record_key(handle: u64) -> u64 {
+    let mut bytes = [0; 12];
+    if !crate::host::read_into(handle as *const u8, &mut bytes) { return 0; }
+    deferred::decode_key(bytes, VIEW_TAG)
+}
+
 /// Levels on demand (`crate::tiles`): where the placed textures start
 /// whose last upload left a held level without tiles (the card had no
 /// room, or no heap could be had), and when (`crate::host::moment`). A
@@ -2594,16 +2600,16 @@ impl HostHeap {
     /// when `list`, which holds the upload of what that view shows, has run:
     /// until then it shows what it showed. (Made at once, the frames on the
     /// card read the new view before its levels were filled.)
-    pub(crate) fn texture_slot_flip(&self, list: &crate::host::HostList, index: u32, handle: u64) {
-        self.flip(list, index, handle, None);
+    pub(crate) fn texture_slot_flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64) {
+        self.flip(list, index, handle, key, None);
     }
 
     /// The same of a slot that shows nothing of the texture the record at
     /// `handle` views, or something else: until then it shows the neutral
     /// texture ([`show_after`]).
-    pub(crate) fn texture_slot_show_after(&self, list: &crate::host::HostList, index: u32, handle: u64) {
-        if self.show_later(index, handle, None) {
-            self.flip(list, index, handle, Some(crate::frame::current()));
+    pub(crate) fn texture_slot_show_after(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64) {
+        if key != 0 && self.show_later(index, handle, Some(key)) {
+            self.flip(list, index, handle, key, Some(crate::frame::current()));
         }
     }
 
@@ -2673,19 +2679,19 @@ impl HostHeap {
         if show_after()
             && index < self.count
             && !self.texture_slot_made_from(index, handle)
-            && let Some(view) = super::view(handle)
+            && let Some((view, key)) = super::view_with_key(handle)
             && let Some(View::Shader(resource, _)) = placed_texture(&view).or(Some(view))
             && crate::resource::buffer_bytes(resource as crate::object::This).is_none()
             && crate::resource::host_resource(resource as crate::object::This).is_some_and(crate::pool::fresh)
             && !crate::texture::ahead::there(resource as crate::object::This)
         {
-            return self.texture_slot_show_after(list, index, handle);
+            return self.texture_slot_show_after(list, index, handle, key);
         }
         self.mirror(index, handle, true);
     }
 
-    fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, late: Option<u64>) {
-        let key = record_key(handle);
+    fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64, late: Option<u64>) {
+        if key == 0 || record_key(handle) != key { return; }
         let flips = self.flips.sender();
         let asked = crate::host::now_ms();
         list.defer_host(move || {
@@ -2701,7 +2707,7 @@ impl HostHeap {
         for event in events {
             let AheadEvent { index, key, asked, frame: since, copy } = event;
             let _made = self.made.lock(index);
-            let Some(handle) = heap.handle(index).filter(|&handle| key != 0 && record_key(handle) == key) else { continue; };
+            let Some(handle) = heap.handle(index).filter(|&handle| key != 0 && checked_record_key(handle) == key) else { continue; };
             if self.made.get(index) == Some(key) && self.kept_in(index).is_some() { continue; }
             if let Some(copy) = copy {
                 let after = crate::host::submissions().0;
@@ -2738,7 +2744,7 @@ impl HostHeap {
             // (A slot shown late is null until now.)
             let view = view_at(f.key as u32, (f.key >> 32) as u32);
             let there = shown != 0 || f.late.is_some();
-            let (true, true, Some(view)) = (f.key != 0 && record_key(f.handle) == f.key, there, view) else {
+            let (true, true, Some(view)) = (f.key != 0 && checked_record_key(f.handle) == f.key, there, view) else {
                 FLIPPED[1].fetch_add(1, Relaxed);
                 LATE[4].fetch_add(u64::from(f.late.is_some()), Relaxed);
                 continue;
@@ -2754,19 +2760,26 @@ impl HostHeap {
                     continue;
                 }
             }
-            let at = if f.expected.is_some() { staged(self.sampler, 0) } else { Some(self.at(f.index)) };
-            let made = at.and_then(|at| make(&view, at));
+            let made = staged(self.sampler, 0).and_then(|at| make(&view, at));
             if let Some(expected) = &f.expected {
                 use windows::core::Interface;
                 let matches = made.as_ref().and_then(|kept| kept.as_ref())
                     .is_some_and(|actual| actual.as_raw() == expected.texture.as_raw());
-                if !matches || record_key(f.handle) != f.key {
-                    if record_key(f.handle) == f.key {
+                if !matches {
+                    if checked_record_key(f.handle) == f.key {
                         let frame = crate::frame::current();
                         self.textures.lock().unwrap_or_else(|e| e.into_inner()).changed(f.index, frame, frame);
                     }
                     continue;
                 }
+            }
+            if checked_record_key(f.handle) != f.key {
+                continue;
+            }
+            if made.is_none() {
+                let frame = crate::frame::current();
+                self.textures.lock().unwrap_or_else(|e| e.into_inner()).changed(f.index, frame, frame);
+                continue;
             }
             if let Some(kept) = made {
                 #[cfg(feature = "diagnostics")]
