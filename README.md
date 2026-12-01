@@ -24,14 +24,15 @@ Requirements:
 
 ## Playing
 
-`./play.sh` is `./run.sh play` with the settings measured best: the Series S profile, the PC's FidelityFX upscaler, write-combined title memory in VRAM, a 30 fps cap, a borderless window and mouse look. `./play.sh --help` lists each setting with its reason. Any `VAR=value` argument overrides one; plain `./run.sh play` uses the runtime's own defaults.
+`./play.sh` is `./run.sh play` with the settings measured best: the Series S profile rendering 1280x720, the PC's FidelityFX upscaler (FSR 4.1 after `./setup.sh fsr4`, RDNA 2 and newer) to 2560x1440, write-combined title memory in VRAM, a borderless window and mouse look, uncapped. `./play.sh --help` lists each setting with its reason. Any `VAR=value` argument overrides one; plain `./run.sh play` uses the runtime's own defaults.
 
-On a 2560x1440 screen there are two working choices:
+On a 2560x1440 screen there are three working choices (median frame time while the camera turns through the open world):
 
 | Command | Picture | Frame time |
 |---|---|---|
-| `./play.sh` | Series S, 1080p output scaled to the screen | ~35 ms |
-| `./play.sh CONSOLE=series-x VICTORY_OUTPUT=2560x1440 VICTORY_RENDER_SCALE=1.0 VICTORY_LEGACY_UI=1` | Series X, native 1440p, UI laid out at 4K and scaled | ~50 ms |
+| `./play.sh` | Series S, 1280x720 upscaled by FSR 4 to 1440p | ~47 ms |
+| `./play.sh VICTORY_OUTPUT=1920x1080 VICTORY_FFX_SCALE= VICTORY_LEGACY_UI=0` | Series S, 1080p output scaled to the screen | about the same |
+| `./play.sh CONSOLE=series-x VICTORY_FFX_SCALE=` | Series X, 1706x960 upscaled by its own upscaler to 1440p | ~60 ms |
 
 ### Measured
 
@@ -39,11 +40,13 @@ Ryzen 7 5800X3D, Radeon RX 6900 XT 16 GB on PCIe 3.0 x16 with Resizable BAR, Mes
 
 | Setup | Median | Notes |
 |---|---|---|
-| Series S, `./play.sh` settings | 33.5 ms | 34.0 ms before lazy mapping |
+| Series S, the earlier `./play.sh` settings (1080p output, 30 fps cap) | 33.5 ms | 34.0 ms before lazy mapping; standing, not turning |
+| Series S, 1280x720 to 1440p with FSR 4.1.1 | 45.8–48.0 ms p50 | camera turning, MangoHud, three runs |
+| Series X, 1706x960 to 1440p | 59.0–61.1 ms p50 | camera turning, MangoHud, two runs |
 | Series X, 2560x1440 native | 50.6 ms | p90 57.7 ms |
 | Series X, 2560x1440 upscaled vs native | 55.1 vs 55.3 ms | an earlier build; card time does not follow the pixel count |
 
-On this card the frame waits on memory traffic over PCIe, not on pixels; the console profile matters more than the resolution.
+On this card the frame waits on the title's processor work and on memory traffic over PCIe, not on pixels: the console profile matters more than the resolution, and freeing VRAM for the game gains nothing (with the desktop's apps closed the same 1.65 GB of title memory sat in VRAM and the frames were no faster).
 
 ## Controls
 
@@ -61,12 +64,13 @@ Put them in `run.conf` or on the command line (`./run.sh play KEY=VAL`, `./play.
 | `CONSOLE` | `series-x` | `series-s`: the Series S profile (`./play.sh` uses it) |
 | `PROTON` | auto-detected | Proton folder (the one containing `files/bin/wine`) |
 | `USE_SYSTEM_WINE` | `0` | `1`: system `wine` instead of Proton |
-| `VICTORY_OUTPUT` | `2560x1440` on Series X | output size; unset on Series S, which stops at load at 2560x1440 |
+| `VICTORY_OUTPUT` | `2560x1440` on Series X | output size (`./play.sh`: `2560x1440`); on Series S at 2560x1440 only with `VICTORY_FFX_SCALE=0.5` |
+| `VICTORY_FFX_SCALE` | unset (2/3) | Series S: FidelityFX's render scale, `0.5` to `1.0` (`./play.sh`: `0.5`, 1280x720 at 1440p; larger renders at 1440p stop at load) |
 | `VICTORY_RENDER_SCALE` | unset (2/3) | Series X: the title's upscaler's scale, `0.5` to `1.0` |
 | `VICTORY_LEGACY_UI` | off | `1`: UI laid out on the 4K stage and scaled to the output |
 | `VICTORY_WINDOW` | framed | `borderless`: frameless window over the primary screen |
 | `VICTORY_FRAME_INTERVAL_MS` | `0` | frame cap in ms (`33`: 30 fps) |
-| `VICTORY_FIDELITYFX_HOST` | off | `1`: the PC's FidelityFX upscaler serves the title's (needs `./setup.sh fsr4`) |
+| `VICTORY_FIDELITYFX_HOST` | off | `1`: the PC's FidelityFX upscaler serves the title's: FSR 4.1 on RDNA 2 and newer after `./setup.sh fsr4` |
 | `VICTORY_FSR_4K` | unset | `performance`, `balanced` or `quality`: FSR to 4K (needs `./setup.sh fsr4`) |
 | `VICTORY_UNIFIED_VRAM_MB` | `1024` | MiB of write-combined title memory in VRAM (`0`: no cap; `./play.sh`: `10240`) |
 | `VICTORY_PHYSICAL_TO_CARD` | off | `1`: the pool of physical pages the title maps only for the card moves to VRAM (`./play.sh`: on; −1.8 ms a frame measured) |
@@ -103,7 +107,7 @@ How frame times, GPU timings (RGP), GPU memory (RMV) and the kernel's GPU schedu
 
 ## Known issues
 
-- **Series S at 2560x1440.** Series S with `VICTORY_OUTPUT=2560x1440` stops at load: a memory pool of the title's is sized for 1080p. Use Series S at 1920x1080 (scaled by the window) or Series X.
+- **Series S at 2560x1440** loads only with a 1280x720 render (`VICTORY_FFX_SCALE=0.5`, the `./play.sh` default): a larger render runs a title memory pool sized for Series S out at load.
 - **`VICTORY_LAZY_CARD=1` is broken**: ground and buildings go missing or black. Off by default.
 - **Ray tracing** (`VICTORY_BVH_BUILDER=1`) is experimental and costly; some ray-tracing shaders hang RADV's compiler and are skipped (`warm-bad.txt`).
 - **Resolution does not buy speed** on PCIe 3.0: see [Measured](#measured).
