@@ -6218,7 +6218,7 @@ impl Host {
         stage.next("submit: the lists' steps");
         #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
         for (_run, list) in runs.iter().enumerate() {
-            let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+            let uploads = list.run_deferred(&mut batch, &air, this_submission, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
             if let Some(prelude) = list.prelude(&uploads, this_submission) {
                 #[cfg(feature = "diagnostics")]
@@ -8140,6 +8140,7 @@ impl HostList {
         &self,
         batch: &mut Batch,
         air: &[(usize, usize)],
+        submission: u64,
         taken: impl Fn(usize) -> bool,
     ) -> Vec<(crate::texture::PreludeUpload, (bool, u32))> {
         #[cfg(feature = "diagnostics")]
@@ -8299,7 +8300,7 @@ impl HostList {
         batch.refresh_textures();
         let mut uploads = Vec::new();
         for mut upload in textures {
-            if let Some(first_upload) = upload.finish_refresh() {
+            if let Some(first_upload) = upload.finish_refresh(submission) {
                 uploads.push((upload, first_upload));
             }
         }

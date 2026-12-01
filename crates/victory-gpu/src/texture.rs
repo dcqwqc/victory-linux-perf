@@ -971,7 +971,7 @@ impl PreludeUpload {
     /// Called on the submitting thread after `self.staging.refresh()` has
     /// completed for this submission. Returns `Some(first_upload)` when the
     /// list's prelude must record `CopyTextureRegion` into `self.copy.texture`.
-    pub(crate) fn finish_refresh(&mut self) -> Option<(bool, u32)> {
+    pub(crate) fn finish_refresh(&mut self, submission: u64) -> Option<(bool, u32)> {
         use std::sync::atomic::Ordering::Relaxed;
         let Some(first_upload) = self.staging.initialized.claim(&self.staging.uploaded, &self.staging.dirty) else {
             if !self.staging.initialized.get() {
@@ -1007,7 +1007,7 @@ impl PreludeUpload {
                 crate::descriptor::host::levels_waiting(self.staging.memory as u64);
             }
         } else {
-            self.staging.note_held(crate::host::submissions().0);
+            self.staging.note_held(submission);
         }
         let levels = self.staging.dirty_levels.swap(0, std::sync::atomic::Ordering::AcqRel);
         Some((first_upload, if first_upload || self.staging.on_demand || levels == 0 { u32::MAX } else { levels }))
@@ -1374,7 +1374,10 @@ impl Staging {
                     continue;
                 }
                 if cached != Some((lo, hi)) {
-                    crate::host::copy_mapped(tiled[lo..hi].as_mut_ptr(), self.memory.wrapping_add(lo), hi - lo, false);
+                    if !upload_ready::full_read(read_count(self.memory.wrapping_add(lo), &mut tiled[lo..hi]), hi - lo) {
+                        failed = true;
+                        break;
+                    }
                     bytes += hi - lo;
                     cached = Some((lo, hi));
                 }
@@ -1505,7 +1508,7 @@ impl Staging {
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
                 let got = read_count(self.memory, read);
-                if got == 0 {
+                if !upload_ready::usable_read(got, read) {
                     last.asked = 0;
                     crate::descriptor::host::read_short(self.memory as u64);
                 } else {
@@ -1614,7 +1617,7 @@ impl Staging {
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
                 let got = read_count(self.memory, read);
-                if got == 0 {
+                if !upload_ready::usable_read(got, read) {
                     last.asked = 0;
                     crate::descriptor::host::read_short(self.memory as u64);
                     return false;
@@ -1747,7 +1750,8 @@ impl Staging {
                 }
                 crate::watch::change_over();
             }
-            if got != 0 && !self.stage(last, read, Some(digest(read)), got == size as u64) {
+            if !upload_ready::usable_read(got as usize, read)
+                || !self.stage(last, read, Some(digest(read)), got == size as u64) {
                 return 0;
             }
             got
@@ -2027,7 +2031,7 @@ pub(crate) fn compare_source(resource: This, first: u32, check: bool) -> (Option
         return (None, None);
     };
     let finished = crate::host::submissions().1;
-    if after > finished || !copy.upload_stamp.completed(finished) {
+    if !copy.upload_stamp.matches(after, finished) {
         return (None, None);
     }
     let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
@@ -2053,8 +2057,9 @@ pub(crate) fn compare_source(resource: This, first: u32, check: bool) -> (Option
         let got = read_count(memory, read);
         if !upload_ready::full_read(got, size) { return (None, None); }
         let hash = digest(read);
-        if hash != held || *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) != Some((from, held, after))
-            || !copy.upload_stamp.completed(crate::host::submissions().1) {
+        let current = copy.holds.lock().unwrap_or_else(|e| e.into_inner());
+        if hash != held || *current != Some((from, held, after))
+            || !copy.upload_stamp.matches(after, crate::host::submissions().1) {
             return (None, None);
         }
         let print = check_len.filter(|_| got == size).map(|n| {

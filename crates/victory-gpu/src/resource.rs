@@ -3465,8 +3465,9 @@ pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Digest)> {
     let copy = made_copy(resource)?;
-    let (first, digest, after) = (*copy.holds.lock().unwrap_or_else(|e| e.into_inner()))?;
-    (after <= crate::host::submissions().1 && copy.upload_stamp.completed(crate::host::submissions().1)).then_some((first, digest))
+    let current = copy.holds.lock().unwrap_or_else(|e| e.into_inner());
+    let (first, digest, after) = (*current)?;
+    copy.upload_stamp.matches(after, crate::host::submissions().1).then_some((first, digest))
 }
 
 /// The resource for a texture placed at `address` with the resource

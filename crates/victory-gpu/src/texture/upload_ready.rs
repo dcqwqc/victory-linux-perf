@@ -28,6 +28,10 @@ pub(super) fn full_read(got: usize, expected: usize) -> bool {
     expected != 0 && got == expected
 }
 
+pub(super) fn usable_read(got: usize, bytes: &[u8]) -> bool {
+    full_read(got, bytes.len()) || (got > 0 && got < bytes.len() && bytes.iter().any(|&b| b != 0))
+}
+
 pub(crate) struct UploadStamp(AtomicU64);
 
 impl Default for UploadStamp {
@@ -49,6 +53,10 @@ impl UploadStamp {
     pub(crate) fn completed(&self, finished: u64) -> bool {
         let submission = self.0.load(Ordering::Acquire);
         submission != u64::MAX && submission <= finished
+    }
+
+    pub(crate) fn matches(&self, submission: u64, finished: u64) -> bool {
+        submission != u64::MAX && submission <= finished && self.0.load(Ordering::Acquire) == submission
     }
 }
 
@@ -114,6 +122,25 @@ mod tests {
         assert!(dirty.load(Ordering::Acquire));
         ready.set(true);
         assert_eq!(ready.claim(&uploaded, &dirty), Some(false));
+    }
+
+    #[test]
+    fn partial_zero_bytes_cannot_replace_valid_staging() {
+        assert!(!usable_read(1, &[0, 0, 0, 0]));
+        assert!(!usable_read(0, &[1, 0, 0, 0]));
+        assert!(usable_read(4, &[0, 0, 0, 0]));
+        assert!(usable_read(1, &[1, 0, 0, 0]));
+    }
+
+    #[test]
+    fn hold_proof_must_match_exact_upload_submission() {
+        let stamp = UploadStamp::default();
+        stamp.submitted(4);
+        assert!(stamp.matches(4, 4));
+        stamp.submitted(5);
+        assert!(!stamp.matches(4, 5));
+        assert!(!stamp.matches(5, 4));
+        assert!(stamp.matches(5, 5));
     }
 
     #[test]
