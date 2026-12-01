@@ -1883,6 +1883,13 @@ pub(crate) fn view(handle: u64) -> Option<View> {
 }
 
 #[cfg(windows)]
+pub(crate) fn view_with_key(handle: u64) -> Option<(View, u64)> {
+    let [_, index, generation] = record_at(handle)?;
+    let view = view_at(index, generation)?;
+    Some((view, u64::from(generation) << 32 | u64::from(index)))
+}
+
+#[cfg(windows)]
 pub(crate) fn checked_view(handle: u64) -> Option<View> {
     let mut bytes = [0; 12];
     if !crate::host::read_into(handle as *const u8, &mut bytes) { return None; }

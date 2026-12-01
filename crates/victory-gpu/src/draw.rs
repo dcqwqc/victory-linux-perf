@@ -3334,7 +3334,7 @@ impl State {
         // the last pass are made again from it; those whose new view's upload
         // has run are made from that.
         host.texture_views_remade();
-        host.texture_slots_retry_ahead(heap, frame);
+        host.texture_slots_finish_ahead(heap, frame);
         host.texture_slots_flip();
         // And with room, the textures whose upload left a held level
         // without the card's memory are uploaded again.
@@ -3645,8 +3645,13 @@ impl State {
                 && !baking
                 && crate::descriptor::host::show_after()
                 && heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle));
+            let mut view_key = 0;
             let view = phase(&mut measure,3,|| heap.handle(index).and_then(|handle| {
-                if shows_other || late { crate::descriptor::view(handle) } else { host.mirror(index, handle, true) }
+                if shows_other || late {
+                    let (view, key) = crate::descriptor::view_with_key(handle)?;
+                    view_key = key;
+                    Some(view)
+                } else { host.mirror(index, handle, true) }
             }));
             let at_once = || {
                 if late && let Some(handle) = heap.handle(index) {
@@ -3728,7 +3733,7 @@ impl State {
                 use crate::texture::ahead::Taken;
                 let (Taken::New(job) | Taken::Known(job)) = ahead;
                 if let Some(handle) = heap.handle(index) {
-                    host.texture_slot_show_ahead(job, index, handle);
+                    host.texture_slot_show_ahead(job, index, handle, view_key);
                 }
                 if changed.is_some() { crate::texture::action_memory::add(4,1); }
                 if let Taken::New(job) = ahead {

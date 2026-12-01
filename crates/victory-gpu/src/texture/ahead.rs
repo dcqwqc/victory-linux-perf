@@ -97,6 +97,10 @@ impl Completion {
 }
 
 impl Job {
+    pub(crate) fn copy(&self) -> Arc<HostTexture> {
+        self.copy.clone()
+    }
+
     pub(crate) fn then(&self, f: impl FnOnce(bool) + Send + 'static) {
         self.completion.then(f);
     }
@@ -435,7 +439,7 @@ fn finish(jobs: Vec<Arc<Job>>, ok: bool) {
         }
         job.completion.finish(true);
     }
-    if ok { crate::descriptor::host::flip_now(); }
+
 }
 
 /// Whether `resource`'s host copy was filled here: no list still brings what
