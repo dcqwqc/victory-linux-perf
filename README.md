@@ -67,6 +67,7 @@ Put them in `run.conf` or on the command line (`./run.sh play KEY=VAL`, `./play.
 | `VICTORY_OUTPUT` | `2560x1440` on Series X | output size (`./play.sh`: `2560x1440`); on Series S at 2560x1440 only with `VICTORY_FFX_SCALE=0.5` |
 | `VICTORY_FFX_SCALE` | unset (2/3) | Series S: FidelityFX's render scale, `0.5` to `1.0` (`./play.sh`: `0.5`, 1280x720 at 1440p; larger renders at 1440p stop at load) |
 | `VICTORY_RENDER_SCALE` | unset (2/3) | Series X: the title's upscaler's scale, `0.5` to `1.0` |
+| `VICTORY_TITLE_POOL_MB` | unset (6236) | Series X: the title's page pool in MiB, `3977` to `10240`, with its address windows grown to match |
 | `VICTORY_LEGACY_UI` | off | `1`: UI laid out on the 4K stage and scaled to the output |
 | `VICTORY_WINDOW` | framed | `borderless`: frameless window over the primary screen |
 | `VICTORY_FRAME_INTERVAL_MS` | `0` | frame cap in ms (`33`: 30 fps) |
