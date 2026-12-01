@@ -208,6 +208,7 @@ pub(crate) struct HostHeap {
     /// table; one a shader picks by a computed index is brought up to date
     /// from here ([`HostHeap::texture_slots_due`]).
     textures: Mutex<TextureQueue>,
+    ahead_retry: std::sync::Arc<Mutex<Vec<(u32, u64)>>>,
     /// Its slots ([`Queued`]).
     queued: std::sync::Arc<Queued>,
     /// Per title slot, the frame (plus one; 0: never) in which a draw last
@@ -1955,6 +1956,7 @@ impl HostHeap {
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
             textures: Mutex::new(TextureQueue { queued: queued.clone(), ..Default::default() }),
+            ahead_retry: Default::default(),
             queued,
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
@@ -2654,9 +2656,14 @@ impl HostHeap {
         let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
         let late = Some(crate::frame::current());
         let asked = crate::host::now_ms();
-        job.then(move || {
-            let flip = Flip { after: 0, heap, index, handle, key, late, asked };
-            FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+        let retry = self.ahead_retry.clone();
+        job.then(move |ok| {
+            if ok {
+                let flip = Flip { after: 0, heap, index, handle, key, late, asked };
+                FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
+            } else {
+                retry.lock().unwrap_or_else(|e| e.into_inner()).push((index, key));
+            }
         });
     }
 
@@ -2690,6 +2697,17 @@ impl HostHeap {
 
     /// Makes the slots whose new view's upload has run
     /// ([`HostHeap::texture_slot_flip`]); returns how many.
+    pub(crate) fn texture_slots_retry_ahead(&self, heap: &super::Heap, frame: u64) {
+        let retries = std::mem::take(&mut *self.ahead_retry.lock().unwrap_or_else(|e| e.into_inner()));
+        for (index, key) in retries {
+            let _made = self.made.lock(index);
+            if key != 0 && heap.handle(index).is_some_and(|handle| record_key(handle) == key)
+                && self.made.get(index) != Some(key) {
+                self.textures.lock().unwrap_or_else(|e| e.into_inner()).changed(index, frame, frame);
+            }
+        }
+    }
+
     pub(crate) fn texture_slots_flip(&self) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let finished = crate::host::submissions().1;
