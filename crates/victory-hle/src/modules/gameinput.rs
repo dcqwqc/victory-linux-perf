@@ -992,6 +992,8 @@ struct State {
     /// Latched scroll wheel key (0x81 up / 0x82 down) and expiry timestamp (us).
     #[cfg(windows)]
     wheel_hold: ScrollKeys,
+    #[cfg(windows)]
+    scroll_radial: bool,
     /// Latched map zoom direction (1=RT in / 2=LT out) and expiry timestamp (us).
     #[cfg(windows)]
     zoom_hold: (u8, u64),
@@ -1058,6 +1060,8 @@ impl Hub {
                 wheel_stick: mouse::WheelStick::default(),
                 #[cfg(windows)]
                 wheel_hold: ScrollKeys::default(),
+                #[cfg(windows)]
+                scroll_radial: false,
                 #[cfg(windows)]
                 zoom_hold: (0, 0),
             }),
@@ -1193,11 +1197,22 @@ impl State {
 
             // Mouse wheel -> native WheelUp/WheelDown (0x81/0x82) outside map,
             // or RT/LT map zoom inside map, latched briefly so 20-30 FPS polls never miss notches.
+            let radial = in_wheel && !in_map && nm.focused;
+            let radial_slots = victory_loader::keyboard_events::RADIAL_SLOTS.load(Ordering::Relaxed);
+            if self.scroll_radial != radial {
+                self.wheel_hold.clear();
+                self.scroll_radial = radial;
+            }
+            let mut radial_scroll = None;
             if !in_map && nm.focused {
                 if let Some(vk) = self.wheel_hold.step(now, nm.wheel) {
-                    let scan = if vk == 0x81 { 0x69 } else { 0x6a };
-                    if !keys.iter().any(|k| k.virtual_key == vk) {
-                        keys.push(KeyState { scan_code: scan, virtual_key: vk, ..Default::default() });
+                    if radial {
+                        if (vk == 0x81 && radial_slots & 1 != 0) || (vk == 0x82 && radial_slots & 2 != 0) { radial_scroll = Some(vk); }
+                    } else {
+                        let scan = if vk == 0x81 { 0x69 } else { 0x6a };
+                        if !keys.iter().any(|k| k.virtual_key == vk) {
+                            keys.push(KeyState { scan_code: scan, virtual_key: vk, ..Default::default() });
+                        }
                     }
                 }
             } else {
@@ -1223,7 +1238,14 @@ impl State {
             }
 
             let mut pad = PadState::default();
-            if in_menu {
+            if radial {
+                self.menu_stepper.clear();
+                let (wx, wy) = self.wheel_stick.step(nm.raw, mouse::sensitivity());
+                pad.right_x = wx;
+                pad.right_y = wy;
+                pad.right_trigger = f32::from(u8::from(radial_scroll == Some(0x81)));
+                pad.left_trigger = f32::from(u8::from(radial_scroll == Some(0x82)));
+            } else if in_menu {
                 self.wheel_stick.clear();
                 if in_map {
                     self.menu_stepper.clear();
@@ -1234,11 +1256,6 @@ impl State {
                 } else {
                     pad.buttons |= self.menu_stepper.step(now, nm.raw);
                 }
-            } else if in_wheel {
-                self.menu_stepper.clear();
-                let (wx, wy) = self.wheel_stick.step(nm.raw, mouse::sensitivity());
-                pad.right_x = wx;
-                pad.right_y = wy;
             } else {
                 self.menu_stepper.clear();
                 self.wheel_stick.clear();

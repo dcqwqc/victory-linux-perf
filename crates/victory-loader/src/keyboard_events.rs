@@ -213,6 +213,7 @@ pub static IN_MAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// A radial wheel (Weapon Wheel / Radio Wheel) is open in play: mouse motion drives a held
 /// radial right-stick angle instead of velocity-based camera look.
 pub static IN_WHEEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static RADIAL_SLOTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The player is in a vehicle (used for smooth steering ramp and context re-translation).
 pub static IN_VEHICLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -329,6 +330,11 @@ fn action_active(action: usize) -> bool {
 
 /// Keeps [`IN_MENU`], [`IN_MAP`], [`IN_WHEEL`], and [`IN_VEHICLE`] current, drives smooth vehicle
 /// steering ramps, and cleanly updates held keys across context switches.
+fn classify_context(play: bool, map: bool, radial: bool, held: bool) -> (bool, bool) {
+    let wheel = !map && (radial || held);
+    (map || (!play && !wheel), wheel)
+}
+
 fn watch_menus(base: usize) {
     let mut play_ptr = 0usize;
     let mut map_move_ptr = 0usize;
@@ -353,15 +359,15 @@ fn watch_menus(base: usize) {
         if play == 0 {
             continue;
         }
-        let menu = !action_active(play);
+        let playing = action_active(play);
         let map_move = find_action(base, MAP_MOVE_ACTION, &mut map_move_ptr);
         let map_acc = find_action(base, MAP_ACCEPT_ACTION, &mut map_acc_ptr);
-        let map = menu && (action_active(map_move) || action_active(map_acc));
+        let map = !playing && (action_active(map_move) || action_active(map_acc));
+        let slots = u32::from(action_active(find_action(base, RADIAL_SLOT_NEXT, &mut rad_next_ptr)))
+            | (u32::from(action_active(find_action(base, RADIAL_SLOT_PREV, &mut rad_prev_ptr))) << 1);
+        let (menu, wheel) = classify_context(playing, map, slots != 0, wheel_hold_active(now));
         let veh = !menu && action_active(find_action(base, VEH_ACCEL_ACTION, &mut veh_ptr));
-        let wheel = !menu
-            && (action_active(find_action(base, RADIAL_SLOT_NEXT, &mut rad_next_ptr))
-                || action_active(find_action(base, RADIAL_SLOT_PREV, &mut rad_prev_ptr))
-                || wheel_hold_active(now));
+        RADIAL_SLOTS.store(if wheel { slots } else { 0 }, Ordering::Relaxed);
 
         let menu_changed = IN_MENU.swap(menu, Ordering::Relaxed) != menu;
         let map_changed = IN_MAP.swap(map, Ordering::Relaxed) != map;
@@ -372,10 +378,13 @@ fn watch_menus(base: usize) {
         }
         if menu_changed {
             WALKING.store(false, Ordering::Relaxed);
-            *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            let keep = {
+                let mut hold = WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner());
+                if wheel { hold.as_ref().map(|(key, _, _)| *key) } else { *hold = None; None }
+            };
             STEER_RAMP.lock().unwrap_or_else(|p| p.into_inner()).reset();
-            release_all_held();
-        } else if veh != was_veh {
+            release_held_except(keep);
+        } else if veh != was_veh && !wheel {
             if veh {
                 WALKING.store(false, Ordering::Relaxed);
             } else {
@@ -483,11 +492,11 @@ fn send_pad_event(object: usize, handler: Handler, source: u32, kind: u32, value
 }
 
 /// Releases all held translated pad sources (e.g. when entering/exiting a menu so movement doesn't stick).
-fn release_all_held() {
+fn release_held_except(keep: Option<u32>) {
     let target = *RELAY_TARGET.lock().unwrap_or_else(|p| p.into_inner());
     let Some((object, handler)) = target else { return };
     let mut held = HELD.lock().unwrap_or_else(|p| p.into_inner());
-    let keys: Vec<u32> = held.iter().map(|h| h.key).collect();
+    let keys: Vec<u32> = held.iter().map(|h| h.key).filter(|k| Some(*k) != keep).collect();
     for k in keys {
         apply_release(&mut held, k, |src, kind, val| send_pad_event(object, handler, src, kind, val));
     }
@@ -775,15 +784,15 @@ unsafe fn translate(me: &Relay, e: &Event) {
                 return;
             }
             if let Some((id, sources)) = resolve_active_sources(base, &actions) {
-                if !in_menu {
-                    if matches!(id, OPEN_WHEEL_ACTION | OPEN_EMOTE_WHEEL | SELECT_ITEM_WHEEL) {
-                        *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) =
-                            Some((key, std::time::Instant::now(), std::time::Duration::ZERO));
-                        IN_WHEEL.store(true, Ordering::Relaxed);
-                    } else if id == VEH_RADIO_ACTION && in_veh {
-                        *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) =
-                            Some((key, std::time::Instant::now(), std::time::Duration::from_millis(160)));
-                    }
+                if matches!(id, OPEN_WHEEL_ACTION | OPEN_EMOTE_WHEEL | SELECT_ITEM_WHEEL)
+                    && !IN_MAP.load(Ordering::Relaxed)
+                {
+                    *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some((key, std::time::Instant::now(), std::time::Duration::ZERO));
+                    IN_WHEEL.store(true, Ordering::Relaxed);
+                } else if id == VEH_RADIO_ACTION && in_veh && !in_menu {
+                    *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some((key, std::time::Instant::now(), std::time::Duration::from_millis(160)));
                 }
                 let (source, value) = (sources[0].0, sources[0].2);
                 let chord = sources.len();
@@ -1159,6 +1168,15 @@ H@foot = INPUT_PICKUP
         assert!(!forward_raw_key(&mut raw, 0x52, 7, true));
         assert!(!forward_raw_key(&mut raw, 0x52, 11, false));
         assert!(raw.is_empty());
+    }
+
+    #[test]
+    fn radial_selection_takes_precedence_over_disabled_movement() {
+        assert_eq!(classify_context(false, false, true, false), (false, true));
+        assert_eq!(classify_context(false, false, false, true), (false, true));
+        assert_eq!(classify_context(false, false, false, false), (true, false));
+        assert_eq!(classify_context(false, true, true, true), (true, false));
+        assert_eq!(classify_context(true, false, false, false), (false, false));
     }
 
     #[test]
