@@ -6219,9 +6219,9 @@ impl Host {
         stage.next("submit: the lists' steps");
         #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
         for (_run, list) in runs.iter().enumerate() {
-            let (uploads, prepared) = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+            let (uploads, mut prepared) = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude(&uploads, this_submission) {
+            if let Some(prelude) = list.prelude(&uploads, this_submission, &mut prepared) {
                 #[cfg(feature = "diagnostics")]
                 marks.push((lists.len(), crate::copystat::Timed::Prelude));
                 lists.push(Some(prelude));
@@ -7350,7 +7350,7 @@ impl HostList {
     /// from the other, if a list submitted earlier left it behind. For
     /// title-written textures refreshed on this submission (`uploads`), it
     /// records `CopyTextureRegion` right before the list runs.
-    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, (bool, u32))], submission: u64) -> Option<ID3D12CommandList> {
+    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, (bool, u32))], submission: u64, prepared: &mut upload_identity::Prepared<crate::texture::UploadProof>) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -7489,7 +7489,8 @@ impl HostList {
         }
         let commands = list.cast().unwrap_or_else(|e| fail(format_args!("a recorded state prelude could not be submitted ({e})")));
         for (upload, _) in uploads {
-            upload.mark_recorded(submission);
+            let proof = upload.mark_recorded(submission);
+            prepared.recorded(upload.copy.serial, proof);
         }
         Some(commands)
     }
@@ -8140,14 +8141,11 @@ impl HostList {
         self.deferred().texture_publications.push((expected, reused, Box::new(work)));
     }
 
-    fn finish_texture_publications(&self, submission: u64, prepared: &upload_identity::Prepared) {
+    fn finish_texture_publications(&self, submission: u64, prepared: &upload_identity::Prepared<crate::texture::UploadProof>) {
         let deferred = self.deferred();
         for (copy, reused, work) in &deferred.texture_publications {
-            let proof = copy.upload_stamp.proof();
-            let proof = proof.filter(|proof| match reused {
-                Some(reused) => proof == reused,
-                None => prepared.permits(copy.serial),
-            });
+            let proof = reused.or_else(|| prepared.receipt(copy.serial));
+            let proof = proof.filter(|&proof| copy.upload_stamp.proof() == Some(proof));
             work(proof, submission);
         }
     }
@@ -8164,7 +8162,7 @@ impl HostList {
         batch: &mut Batch,
         air: &[(usize, usize)],
         taken: impl Fn(usize) -> bool,
-    ) -> (Vec<(crate::texture::PreludeUpload, (bool, u32))>, upload_identity::Prepared) {
+    ) -> (Vec<(crate::texture::PreludeUpload, (bool, u32))>, upload_identity::Prepared<crate::texture::UploadProof>) {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
         // The time and the bytes of the copies and fills, some 13,000 a
@@ -8326,7 +8324,7 @@ impl HostList {
         for mut upload in textures {
             let claimed = upload.finish_refresh();
             if has_publications {
-                prepared.note(upload.copy.serial, upload.publication_ready());
+                prepared.note(upload.copy.serial, upload.publication_ready(), claimed.is_some(), upload.copy.upload_stamp.proof());
             }
             if let Some(first_upload) = claimed {
                 uploads.push((upload, first_upload));

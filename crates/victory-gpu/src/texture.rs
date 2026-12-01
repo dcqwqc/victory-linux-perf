@@ -971,9 +971,10 @@ impl PreludeUpload {
             && self.staging.uploaded.load(Acquire) && !self.staging.dirty.load(Acquire)
     }
 
-    pub(crate) fn mark_recorded(&self, submission: u64) {
+    pub(crate) fn mark_recorded(&self, submission: u64) -> UploadProof {
         let proof = self.copy.upload_stamp.submitted(submission);
         if self.on_demand.is_none() { self.staging.note_held(proof); }
+        proof
     }
 
     /// The title memory the texture is read from: address and bytes.
@@ -1781,7 +1782,8 @@ impl Staging {
         last.partial = Some(crate::frame::current());
         UNLOCKED[2].fetch_add(1, Relaxed);
         if !accepted || got < there.max(self.expected.load(Relaxed)) {
-            if !accepted { last.publishable = false; }
+            last.publishable = false;
+            last.partial = None;
             UNLOCKED[3].fetch_add(1, Relaxed);
             last.asked = 0;
             crate::descriptor::host::read_short(start);

@@ -25,16 +25,46 @@ impl<T> UploadIdentities<T> {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Prepared(HashMap<u64, bool>);
+struct Receipt<P> {
+    valid: bool,
+    recording: bool,
+    proof: Option<P>,
+}
 
-impl Prepared {
-    pub(super) fn note(&mut self, serial: u64, valid: bool) {
-        self.0.entry(serial).and_modify(|previous| *previous &= valid).or_insert(valid);
+pub(super) struct Prepared<P>(HashMap<u64, Receipt<P>>);
+
+impl<P> Default for Prepared<P> {
+    fn default() -> Self {
+        Self(HashMap::new())
+    }
+}
+
+impl<P: Copy + Eq> Prepared<P> {
+    pub(super) fn note(&mut self, serial: u64, valid: bool, recording: bool, proof: Option<P>) {
+        let entry = self.0.entry(serial).or_insert(Receipt { valid: true, recording: false, proof: None });
+        entry.valid &= valid;
+        if recording {
+            entry.recording = true;
+            entry.proof = None;
+        } else if !entry.recording {
+            if let Some(prior) = entry.proof {
+                entry.valid &= proof == Some(prior);
+            } else {
+                entry.proof = proof;
+                entry.valid &= proof.is_some();
+            }
+        }
     }
 
-    pub(super) fn permits(&self, serial: u64) -> bool {
-        self.0.get(&serial) == Some(&true)
+    pub(super) fn recorded(&mut self, serial: u64, proof: P) {
+        if let Some(entry) = self.0.get_mut(&serial) {
+            if entry.recording && entry.valid { entry.proof = Some(proof); }
+        }
+    }
+
+    pub(super) fn receipt(&self, serial: u64) -> Option<P> {
+        let entry = self.0.get(&serial)?;
+        entry.valid.then_some(entry.proof).flatten()
     }
 }
 
@@ -45,14 +75,40 @@ mod tests {
     #[test]
     fn failed_refresh_cannot_authorize_publication_with_old_receipt() {
         let mut prepared = Prepared::default();
-        assert!(!prepared.permits(1));
-        prepared.note(1, true);
-        assert!(prepared.permits(1));
-        prepared.note(1, false);
-        prepared.note(1, true);
-        assert!(!prepared.permits(1));
-        prepared.note(2, true);
-        assert!(prepared.permits(2));
+        assert_eq!(prepared.receipt(1), None);
+        prepared.note(1, true, false, Some(10));
+        assert_eq!(prepared.receipt(1), Some(10));
+        prepared.note(1, false, false, Some(10));
+        prepared.note(1, true, true, None);
+        prepared.recorded(1, 11);
+        assert_eq!(prepared.receipt(1), None);
+        prepared.note(2, true, true, None);
+        assert_eq!(prepared.receipt(2), None);
+        prepared.recorded(2, 12);
+        assert_eq!(prepared.receipt(2), Some(12));
+    }
+
+    #[test]
+    fn recorded_receipt_names_the_last_actual_producer() {
+        let mut prepared = Prepared::default();
+        prepared.note(1, true, true, None);
+        prepared.note(1, true, false, Some(7));
+        assert_eq!(prepared.receipt(1), None);
+        prepared.recorded(1, 8);
+        prepared.recorded(1, 9);
+        assert_eq!(prepared.receipt(1), Some(9));
+        prepared.recorded(3, 10);
+        assert_eq!(prepared.receipt(3), None);
+    }
+
+    #[test]
+    fn inconsistent_clean_receipts_are_rejected() {
+        let mut prepared = Prepared::default();
+        prepared.note(1, true, false, Some(1));
+        prepared.note(1, true, false, Some(2));
+        assert_eq!(prepared.receipt(1), None);
+        prepared.note(2, true, false, None);
+        assert_eq!(prepared.receipt(2), None);
     }
 
     #[test]
