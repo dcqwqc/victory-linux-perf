@@ -950,6 +950,8 @@ pub(crate) struct PreludeUpload {
 }
 
 impl PreludeUpload {
+    pub(crate) fn resource_key(&self) -> usize { self.resource }
+
     /// The title memory the texture is read from: address and bytes.
     pub(crate) fn memory(&self) -> (usize, usize) {
         self.staging.memory()
@@ -1939,34 +1941,34 @@ fn staged_from(resource: This) -> u32 {
 /// byte, and a texture uploaded again costs a staging buffer, a detiling and
 /// a copy more than this look.) `VICTORY_TEXTURE_SAME=0`: not asked.
 pub(crate) fn unchanged(resource: This, first: u32) -> bool {
-    compare_source(resource, first, false).0
+    compare_source(resource, first, false).0.is_some()
 }
 
 pub(crate) type SourcePrint = ((u64, u64), (u64, bool));
 
-pub(crate) fn compare_source(resource: This, first: u32, check: bool) -> (bool, Option<SourcePrint>) {
+pub(crate) fn compare_source(resource: This, first: u32, check: bool) -> (Option<Arc<crate::resource::HostTexture>>, Option<SourcePrint>) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SAME").is_none_or(|v| v != "0")) {
-        return (false, None);
+        return (None, None);
     }
     let Some(copy) = crate::resource::made_copy(resource) else {
-        return (false, None);
+        return (None, None);
     };
     let Some((from, held)) = *copy.holds.lock().unwrap_or_else(|e| e.into_inner()) else {
-        return (false, None);
+        return (None, None);
     };
     let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
-        return (false, None);
+        return (None, None);
     };
     let Some(layout) = crate::resource::texture_layout(&desc) else {
-        return (false, None);
+        return (None, None);
     };
     let layout = &layout.planes[0].layout;
     if from > crate::resource::read_from(layout, first).max(copy.base) {
-        return (false, None);
+        return (None, None);
     }
     let size = layout.bytes_from(from) as usize;
-    if card::on() && crate::um::touches_card(memory as usize,size) { return (false, None); }
+    if card::on() && crate::um::touches_card(memory as usize,size) { return (None, None); }
     let check_len = if check && !crate::um::touches_card(memory as usize, size) {
         let bytes = layout.bytes_from(crate::resource::read_from(layout, first)) as usize;
         (bytes <= size).then_some(bytes)
@@ -1976,13 +1978,13 @@ pub(crate) fn compare_source(resource: This, first: u32, check: bool) -> (bool, 
     }
     with_read(size, |read| {
         let got = crate::host::read_there(memory, read);
-        if got == 0 { return (false, None); }
+        if got == 0 { return (None, None); }
         let hash = digest(read);
-        if hash != held { return (false, None); }
+        if hash != held { return (None, None); }
         let print = check_len.filter(|_| got == size).map(|n| {
             ((memory as u64, n as u64), snapshot_print(&read[..n], (n == size).then_some(hash)))
         });
-        (true, print)
+        (Some(copy.clone()), print)
     })
 }
 

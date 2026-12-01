@@ -2488,6 +2488,7 @@ struct Deferred {
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize>,
+    texture_uploads: upload_identity::UploadIdentities<crate::resource::HostTexture>,
     texture_aliases: std::collections::HashMap<usize, usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
@@ -4098,6 +4099,7 @@ mod place;
 pub(crate) mod rec;
 mod send;
 mod upq;
+mod upload_identity;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
@@ -8114,7 +8116,13 @@ impl HostList {
     /// submitted and records its upload on the prelude if changed, keeping
     /// both staging and host texture alive until the list is reset.
     pub(crate) fn defer_texture(&self, upload: crate::texture::PreludeUpload) {
-        self.deferred().copies.push(Step::Texture(upload));
+        let mut deferred = self.deferred();
+        deferred.texture_uploads.remember(upload.resource_key(), &upload.copy);
+        deferred.copies.push(Step::Texture(upload));
+    }
+
+    pub(crate) fn recorded_texture_copy(&self, resource: usize) -> Option<std::sync::Arc<crate::resource::HostTexture>> {
+        self.deferred().texture_uploads.get(resource)
     }
 
     /// Runs the list's submission-time steps; refreshes go into `batch`

@@ -342,7 +342,7 @@ struct Flip {
     late: Option<u64>,
     /// When it was asked (`crate::host::now_ms`), for `crate::texlate`.
     asked: u64,
-    expected: Option<std::sync::Arc<crate::resource::HostTexture>>,
+    expected: std::sync::Arc<crate::resource::HostTexture>,
 }
 
 /// Whether a title slot shows a texture that is new to it only once the
@@ -382,7 +382,7 @@ pub(crate) static NEW_LATER: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// The submissions begun when the host texture `view` shows was made, if
 /// one begun before that may still run ([`crate::pool::begun_before`]). The
 /// host texture is made here if it is not yet, as [`make`] would.
-fn begun_before(view: &View) -> Option<u64> {
+fn begun_before(view: &View) -> Option<(u64, std::sync::Arc<crate::resource::HostTexture>)> {
     // (Resolved first: the texture made here, a moment ago, is the case.)
     let shader = match view {
         View::Placed(false, resource, _) if resource[0] != 1 => placed_texture(view)?,
@@ -392,8 +392,8 @@ fn begun_before(view: &View) -> Option<u64> {
     let View::Shader(resource, _) = shader else {
         return None;
     };
-    let texture = crate::resource::host_resource(resource as crate::object::This)?;
-    crate::pool::begun_before(texture)
+    let copy = crate::resource::host_copy(resource as crate::object::This)?;
+    Some((crate::pool::begun_before(&copy.texture)?, copy))
 }
 
 /// Slots shown late ([`show_after`]), the frames they waited, the longest;
@@ -2600,16 +2600,16 @@ impl HostHeap {
     /// when `list`, which holds the upload of what that view shows, has run:
     /// until then it shows what it showed. (Made at once, the frames on the
     /// card read the new view before its levels were filled.)
-    pub(crate) fn texture_slot_flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64) {
-        self.flip(list, index, handle, key, None);
+    pub(crate) fn texture_slot_flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64, copy: std::sync::Arc<crate::resource::HostTexture>) {
+        self.flip(list, index, handle, key, None, copy);
     }
 
     /// The same of a slot that shows nothing of the texture the record at
     /// `handle` views, or something else: until then it shows the neutral
     /// texture ([`show_after`]).
-    pub(crate) fn texture_slot_show_after(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64) {
+    pub(crate) fn texture_slot_show_after(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64, copy: std::sync::Arc<crate::resource::HostTexture>) {
         if key != 0 && self.show_later(index, handle, Some(key)) {
-            self.flip(list, index, handle, key, Some(crate::frame::current()));
+            self.flip(list, index, handle, key, Some(crate::frame::current()), copy);
         }
     }
 
@@ -2617,7 +2617,7 @@ impl HostHeap {
     /// is shown. False: it shows it, or there is none.
     fn show_later(&self, index: u32, handle: u64, expected: Option<u64>) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
-        let key = record_key(handle);
+        let key = checked_record_key(handle);
         if expected.is_some_and(|expected| key != expected) { return false; }
         let view = view_at(key as u32, (key >> 32) as u32);
         let (true, Some(view)) = (key != 0, view) else {
@@ -2628,7 +2628,7 @@ impl HostHeap {
             let Some(shown) = self.made.get(index) else {
                 return false;
             };
-            if record_key(handle) != key || (shown == key && self.kept_in(index).is_some()) {
+            if checked_record_key(handle) != key || (shown == key && self.kept_in(index).is_some()) {
                 return false;
             }
             // (As `mirror`.)
@@ -2685,18 +2685,24 @@ impl HostHeap {
             && crate::resource::host_resource(resource as crate::object::This).is_some_and(crate::pool::fresh)
             && !crate::texture::ahead::there(resource as crate::object::This)
         {
-            return self.texture_slot_show_after(list, index, handle, key);
+            if let Some(copy) = list.recorded_texture_copy(resource) {
+                self.texture_slot_show_after(list, index, handle, key, copy);
+            } else {
+                let frame = crate::frame::current();
+                self.textures.lock().unwrap_or_else(|e| e.into_inner()).changed(index, frame, frame);
+            }
+            return;
         }
         self.mirror(index, handle, true);
     }
 
-    fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64, late: Option<u64>) {
-        if key == 0 || record_key(handle) != key { return; }
+    fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, key: u64, late: Option<u64>, expected: std::sync::Arc<crate::resource::HostTexture>) {
+        if key == 0 || checked_record_key(handle) != key { return; }
         let flips = self.flips.sender();
         let asked = crate::host::now_ms();
         list.defer_host(move || {
             let after = crate::host::submissions().0;
-            flips.push(Flip { after, new_pending: false, index, handle, key, late, asked, expected: None });
+            flips.push(Flip { after, new_pending: false, index, handle, key, late, asked, expected: expected.clone() });
         });
     }
 
@@ -2713,7 +2719,7 @@ impl HostHeap {
                 let after = crate::host::submissions().0;
                 self.flips.push(Flip {
                     after, new_pending: false, index, handle, key,
-                    late: Some(since), asked, expected: Some(copy),
+                    late: Some(since), asked, expected: copy,
                 });
             } else {
                 self.textures.lock().unwrap_or_else(|e| e.into_inner()).changed(index, frame, frame);
@@ -2761,22 +2767,13 @@ impl HostHeap {
                 }
             }
             let made = staged(self.sampler, 0).and_then(|at| make(&view, at));
-            if let Some(expected) = &f.expected {
-                use windows::core::Interface;
-                let matches = made.as_ref().and_then(|kept| kept.as_ref())
-                    .is_some_and(|actual| actual.as_raw() == expected.texture.as_raw());
-                if !matches {
-                    if checked_record_key(f.handle) == f.key {
-                        let frame = crate::frame::current();
-                        self.textures.lock().unwrap_or_else(|e| e.into_inner()).changed(f.index, frame, frame);
-                    }
-                    continue;
-                }
-            }
+            use windows::core::Interface;
+            let matches = made.as_ref().and_then(|kept| kept.as_ref())
+                .is_some_and(|actual| actual.as_raw() == f.expected.texture.as_raw());
             if checked_record_key(f.handle) != f.key {
                 continue;
             }
-            if made.is_none() {
+            if !matches {
                 let frame = crate::frame::current();
                 self.textures.lock().unwrap_or_else(|e| e.into_inner()).changed(f.index, frame, frame);
                 continue;
@@ -3786,7 +3783,7 @@ impl HostHeap {
                 && !self.sampler
                 && show_new_later()
                 && is_texture_view(&view)
-                && let Some(after) = begun_before(&view)
+                && let Some((after, copy)) = begun_before(&view)
             {
                 // Asked again (each draw that reads the slot, each pass)
                 // while it waits: nothing more to do.
@@ -3811,7 +3808,7 @@ impl HostHeap {
                     self.keep(index, kept);
                 }
                 let late = Some(crate::frame::current());
-                let flip = Flip { after, new_pending: true, index, handle, key, late, asked: crate::host::now_ms(), expected: None };
+                let flip = Flip { after, new_pending: true, index, handle, key, late, asked: crate::host::now_ms(), expected: copy };
                 self.flips.push(flip);
                 NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 drop(held);

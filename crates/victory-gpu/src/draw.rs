@@ -3684,23 +3684,19 @@ impl State {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
-            let (same, print) = if tabled { (false, None) } else {
+            let (same, print) = if tabled { (None, None) } else {
                 let check = crate::texture::snapshot_checks() && partly.is_none() && heap_recheck();
                 phase(&mut measure, 4, || crate::texture::compare_source(resource, first, check))
             };
-            if same {
+            if let Some(copy) = same {
                 if changed.is_some() { crate::texture::action_memory::add(3,1); }
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
-                if shows_other && let Some(handle) = heap.handle(index) {
-                    let _ = host.mirror(index, handle, true);
-                }
-                // Its bytes are in, or on the way there in a list before.
-                if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
-                    if let Some(handle) = heap.handle(index) {
-                        host.texture_slot_show_after(list, index, handle, view_key);
+                if let Some(handle) = heap.handle(index) {
+                    if shows_other {
+                        host.texture_slot_flip(list, index, handle, view_key, copy);
+                    } else if late {
+                        host.texture_slot_show_after(list, index, handle, view_key, copy);
                     }
-                } else {
-                    at_once();
                 }
                 let again = partly.map(|mapped| (frame + 1, mapped));
                 if let Some(((at, len), (print, blank))) = print {
@@ -3765,11 +3761,16 @@ impl State {
                 note(if waited { Kind::Waited } else { Kind::Ready }, since);
                 note(Kind::Noticed, away);
             }
-            if shows_other && let Some(handle) = heap.handle(index) {
-                phase(&mut measure,7,|| host.texture_slot_flip(list, index, handle, view_key));
-            }
-            if late && let Some(handle) = heap.handle(index) {
-                host.texture_slot_show_after(list, index, handle, view_key);
+            if (shows_other || late) && let Some(handle) = heap.handle(index) {
+                let Some(copy) = list.recorded_texture_copy(resource as usize) else {
+                    host.texture_slot_later(index, write, frame, most);
+                    continue;
+                };
+                if shows_other {
+                    phase(&mut measure,7,|| host.texture_slot_flip(list, index, handle, view_key, copy));
+                } else {
+                    host.texture_slot_show_after(list, index, handle, view_key, copy);
+                }
             }
             #[cfg(feature = "diagnostics")]
             if crate::book::on()
