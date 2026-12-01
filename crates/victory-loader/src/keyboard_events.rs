@@ -68,6 +68,12 @@ unsafe extern "system" fn relay(me: *mut c_void, event: *const Event) {
     }
     // SAFETY: on the title's thread, with the title's handler and object.
     unsafe { translate(me, &e) };
+    if exclusive_keys() && !forward_raw_key(
+        &mut RAW_FORWARDED.lock().unwrap_or_else(|p| p.into_inner()),
+        e.source >> 8, e.kind, mapped_key(e.source >> 8),
+    ) {
+        return;
+    }
     let count = (me.object as usize + BUFFER_COUNT) as *const u16;
     // SAFETY: the buffer object's count; read without its lock, for the log only.
     let before = unsafe { count.read_volatile() };
@@ -91,6 +97,43 @@ const PAD_INDEX: u32 = 1;
 /// A key, the actions it stands for in play, and those it stands for in menus (in order of
 /// preference; ids = joaat of their `INPUT_*` names).
 type KeyEntry = (u32, Vec<u32>, Vec<u32>);
+
+fn exclusive_keys() -> bool {
+    static EXCLUSIVE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("VICTORY_EXCLUSIVE_KEYS").is_some_and(|v| v == "1"));
+    *EXCLUSIVE
+}
+
+static RAW_FORWARDED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+fn forward_raw_key(pressed: &mut Vec<u32>, key: u32, kind: u32, mapped: bool) -> bool {
+    match kind {
+        7 => {
+            if pressed.contains(&key) { return true; }
+            if mapped { return false; }
+            pressed.push(key);
+            true
+        }
+        11 => {
+            let was_forwarded = pressed.contains(&key);
+            pressed.retain(|&k| k != key);
+            was_forwarded
+        }
+        _ => !mapped,
+    }
+}
+
+fn mapped_key(key: u32) -> bool {
+    KEY_MAP.lock().unwrap_or_else(|p| p.into_inner()).entries.iter().any(|(k, _, _)| k & 0xff == key)
+}
+
+fn context_actions(entries: &[KeyEntry], key: u32, menu: bool, vehicle: bool, strict: bool) -> Vec<u32> {
+    let regular = entries.iter().find(|(k, _, _)| *k == key);
+    if menu {
+        return regular.map(|(_, play, menu)| if strict { menu.clone() } else { menu.iter().chain(play.iter()).copied().collect() }).unwrap_or_default();
+    }
+    let contextual = key | if vehicle { 0x100 } else { 0x200 };
+    entries.iter().find(|(k, _, _)| *k == contextual).or(regular).map(|(_, play, _)| play.clone()).unwrap_or_default()
+}
 
 /// The keys' actions: from `VICTORY_NATIVE_KEYS` (read again when the file changes, looked at at
 /// most once a second) or `VICTORY_KEY_ACTIONS`.
@@ -119,7 +162,17 @@ impl KeyMap {
         }
         match std::fs::read_to_string(&file) {
             Ok(text) => {
-                self.entries = parse_native_keys(&text);
+                let entries = if exclusive_keys() {
+                    match parse_native_keys_checked(&text) {
+                        Ok(entries) => entries,
+                        Err(error) => {
+                            tracing::warn!(target: "keyboard_events", %error, file = %file.display(), "invalid input configuration; keeping previous bindings");
+                            self.modified = modified;
+                            return;
+                        }
+                    }
+                } else { parse_native_keys(&text) };
+                self.entries = entries;
                 self.modified = modified;
                 tracing::info!(target: "keyboard_events", keys = self.entries.len(), file = %file.display(), "native keys read: each key stands for the game's own actions");
             }
@@ -265,7 +318,7 @@ fn find_action(base: usize, id: u32, cached: &mut usize) -> usize {
     if count == 0 || array == 0 {
         return 0;
     }
-    if *cached == 0 || read32(*cached + 0x128) != id {
+    if *cached < array || *cached >= array.saturating_add(count.saturating_mul(0x160)) || (*cached - array) % 0x160 != 0 || read32(*cached + 0x128) != id {
         *cached = (0..count).map(|i| array + i * 0x160).find(|&a| read32(a + 0x128) == id).unwrap_or(0);
     }
     *cached
@@ -317,7 +370,7 @@ fn watch_menus(base: usize) {
         let map_changed = IN_MAP.swap(map, Ordering::Relaxed) != map;
         let wheel_changed = IN_WHEEL.swap(wheel, Ordering::Relaxed) != wheel;
         IN_VEHICLE.store(veh, Ordering::Relaxed);
-        if menu_changed || map_changed || wheel_changed {
+        if menu_changed || map_changed || wheel_changed || veh != was_veh {
             tracing::info!(target: "keyboard_events", menu, map, wheel, veh, "input context changed");
         }
         if menu_changed {
@@ -459,9 +512,13 @@ fn retranslate_held(base: usize, in_menu: bool) {
     }
     let map = KEY_MAP.lock().unwrap_or_else(|p| p.into_inner());
     for key in keys {
-        let Some((_, play, menu)) = map.entries.iter().find(|(k, _, _)| *k == key) else { continue };
-        let actions: Vec<u32> = if in_menu { menu.iter().chain(play.iter()).copied().collect() } else { play.clone() };
-        let Some((_, new_sources)) = resolve_active_sources(base, &actions) else { continue };
+        let strict = exclusive_keys();
+        let actions = context_actions(&map.entries, key, in_menu, IN_VEHICLE.load(Ordering::Relaxed), strict);
+        let new_sources = match resolve_active_sources(base, &actions) {
+            Some((_, sources)) => sources,
+            None if strict => Vec::new(),
+            None => continue,
+        };
         let old_sources: Vec<(u32, bool, f32)> =
             held.iter().filter(|h| h.key == key).map(|h| (h.source, h.axis, h.value)).collect();
         let same = old_sources.len() == new_sources.len()
@@ -469,11 +526,14 @@ fn retranslate_held(base: usize, in_menu: bool) {
                 .iter()
                 .zip(new_sources.iter())
                 .all(|(a, b)| a.0 == b.0 && a.1 == b.1 && (a.2 - b.2).abs() <= 1e-4);
-        if !same {
+        let continuous = !strict || (old_sources.iter().all(|(_, axis, _)| *axis) && new_sources.iter().all(|(_, axis, _)| *axis));
+        if !same || !continuous {
             apply_release(&mut held, key, |src, kind, val| send_pad_event(object, handler, src, kind, val));
-            apply_press_many(&mut held, key, &new_sources, |src, kind, val| {
-                send_pad_event(object, handler, src, kind, val)
-            });
+            if continuous {
+                apply_press_many(&mut held, key, &new_sources, |src, kind, val| {
+                    send_pad_event(object, handler, src, kind, val)
+                });
+            }
         }
     }
 }
@@ -545,12 +605,33 @@ fn parse_native_keys(text: &str) -> Vec<KeyEntry> {
         .map(|l| l.split('#').next().unwrap_or(""))
         .filter_map(|l| {
             let (key, actions) = l.split_once('=')?;
-            let key = key_code(key)?;
+            let (key, context) = key.trim().split_once('@').unwrap_or((key.trim(), ""));
+            let key = key_code(key)? | match context.trim() { "" => 0, "vehicle" => 0x100, "foot" => 0x200, _ => return None };
             let (play, menu) = actions.split_once('|').unwrap_or((actions, ""));
             let (play, menu) = (ids(play), ids(menu));
             (!play.is_empty() || !menu.is_empty()).then_some((key, play, menu))
         })
         .collect()
+}
+
+fn parse_native_keys_checked(text: &str) -> Result<Vec<KeyEntry>, String> {
+    let mut entries: Vec<KeyEntry> = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() { continue; }
+        let mut parsed = parse_native_keys(line);
+        let entry = parsed.pop().ok_or_else(|| format!("invalid binding on line {}", index + 1))?;
+        let (key, actions) = line.split_once('=').unwrap();
+        let valid = actions.matches('|').count() <= 1 && actions.split([',', '|']).map(str::trim).filter(|a| !a.is_empty()).all(|a| {
+            (a.starts_with("INPUT_") || a.starts_with("VERTEX_")) && a.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        });
+        if !valid || (key.contains('@') && actions.contains('|')) || entries.iter().any(|e| e.0 == entry.0) {
+            return Err(format!("conflicting or malformed binding on line {}", index + 1));
+        }
+        entries.push(entry);
+    }
+    if entries.is_empty() { return Err("empty binding configuration".into()); }
+    Ok(entries)
 }
 
 /// A pad source that is an axis (sticks and triggers) rather than a button.
@@ -621,14 +702,9 @@ fn resolve_active_sources(base: usize, actions: &[u32]) -> Option<(u32, Vec<(u32
 /// On the title's thread, inside the keyboard's event broadcast.
 unsafe fn translate(me: &Relay, e: &Event) {
     let key = e.source >> 8;
-    let (play, menu) = {
-        let mut map = KEY_MAP.lock().unwrap_or_else(|p| p.into_inner());
-        if e.kind == 7 {
-            map.refresh();
-        }
-        let Some((_, play, menu)) = map.entries.iter().find(|(k, _, _)| *k == key) else { return };
-        (play.clone(), menu.clone())
-    };
+    if e.kind == 7 {
+        KEY_MAP.lock().unwrap_or_else(|p| p.into_inner()).refresh();
+    }
     let base = IMAGE.load(Ordering::Relaxed);
     // SAFETY (both): the title's action array and its objects, read only.
     let read32 = |at: usize| unsafe { std::ptr::read_volatile(at as *const u32) };
@@ -642,8 +718,11 @@ unsafe fn translate(me: &Relay, e: &Event) {
             .is_some_and(|a| read32(a + 0x158) & 2 == 0)
     };
     // In play only the play actions; in a menu the menu actions first.
-    let actions: Vec<u32> = if in_menu { menu.iter().chain(play.iter()).copied().collect() } else { play };
-    let in_veh = !in_menu && IN_VEHICLE.load(Ordering::Relaxed);
+    let in_veh = !in_menu && {
+        let mut ptr = 0;
+        action_active(find_action(base, VEH_ACCEL_ACTION, &mut ptr))
+    };
+    let actions = context_actions(&KEY_MAP.lock().unwrap_or_else(|p| p.into_inner()).entries, key, in_menu, in_veh, exclusive_keys());
     let send = |source: u32, kind: u32, value: f32| {
         let final_val = if kind == 3 {
             if in_veh && source == 0x3010 {
@@ -713,7 +792,7 @@ unsafe fn translate(me: &Relay, e: &Event) {
                 let chord = sources.len();
                 apply_press_many(&mut held, key, &sources, send);
                 static SAID: AtomicU64 = AtomicU64::new(0);
-                if SAID.fetch_add(1, Ordering::Relaxed) < 200 {
+                if SAID.fetch_add(1, Ordering::Relaxed) < 200 || std::env::var_os("VICTORY_INPUT_TRACE").is_some_and(|v| v == "1") {
                     tracing::info!(target: "keyboard_events", key = format_args!("{key:#x}"), action = format_args!("{id:#010x}"), source = format_args!("{source:#x}"), chord, value, "key sent as its active action's pad source");
                 }
             }
@@ -1058,6 +1137,42 @@ mod tests {
         assert_eq!(map[3].0, 0x82);
         assert_eq!(map[4].0, 0x74);
         assert_eq!(map.len(), 5);
+    }
+
+    #[test]
+    fn contextual_bindings_do_not_leak_into_other_contexts() {
+        let map = parse_native_keys("R = INPUT_RELOAD | INPUT_GAME_MENU_OPTION
+R@vehicle = INPUT_VEH_RELOAD
+H@vehicle = INPUT_VEH_HEADLIGHT_NEXT
+H@foot = INPUT_PICKUP
+");
+        assert_eq!(context_actions(&map, 0x52, false, false, true), vec![joaat("INPUT_RELOAD")]);
+        assert_eq!(context_actions(&map, 0x52, false, true, true), vec![joaat("INPUT_VEH_RELOAD")]);
+        assert_eq!(context_actions(&map, 0x52, true, true, true), vec![joaat("INPUT_GAME_MENU_OPTION")]);
+        assert_eq!(context_actions(&map, 0x48, false, true, true), vec![joaat("INPUT_VEH_HEADLIGHT_NEXT")]);
+        assert_eq!(context_actions(&map, 0x48, false, false, true), vec![joaat("INPUT_PICKUP")]);
+        assert!(context_actions(&map, 0x48, true, false, true).is_empty());
+    }
+
+    #[test]
+    fn raw_event_release_follows_press_across_configuration_changes() {
+        let mut raw = Vec::new();
+        assert!(forward_raw_key(&mut raw, 0x48, 7, false));
+        assert!(forward_raw_key(&mut raw, 0x48, 11, true));
+        assert!(!forward_raw_key(&mut raw, 0x52, 7, true));
+        assert!(!forward_raw_key(&mut raw, 0x52, 11, false));
+        assert!(raw.is_empty());
+    }
+
+    #[test]
+    fn invalid_config_is_rejected_as_a_unit() {
+        assert!(parse_native_keys_checked("R = INPUT_RELOAD
+R@vehicle = INPUT_VEH_RELOAD
+").is_ok());
+        for invalid in ["R = INPUT_RELOAD
+r = INPUT_RELOAD", "R@boat = INPUT_RELOAD", "R = INPUT_RELOAD | typo", "R@foot = INPUT_RELOAD | INPUT_JUMP", "# empty"] {
+            assert!(parse_native_keys_checked(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]
