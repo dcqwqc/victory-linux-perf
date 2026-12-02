@@ -47,7 +47,7 @@ Prompt movies remain cached for the process lifetime. This is initial family sel
 
 ## Runtime acceptance still required
 
-The full victory executable has not yet been rebuilt from the current branch, and the candidate has not been installed or deployed. Tachibana currently has an active GTA runtime, so it must not be hot-swapped or restarted during gameplay.
+The full victory executable has not yet been rebuilt from the current branch, and the candidate has not been installed or deployed. Do not hot-swap or restart an active gameplay session.
 
 After the active session exits, rebuild the full victory executable from this branch, rerun the Windows test suites, deploy through the normal isolated test path, then verify:
 

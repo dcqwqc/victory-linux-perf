@@ -5,6 +5,11 @@ on:
 permissions:
   contents: read
 jobs:
+  asset-policy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo xtask policy
   glyphs:
     runs-on: ubuntu-latest
     steps:
@@ -12,6 +17,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - run: python tools/verify-native-profile.py
+      - run: bash -n tools/play-native.sh && bash -n tools/prepare-weston.sh
       - run: python -m unittest discover -s tests -p 'test_*prompt_glyph*.py'
       - run: python -I tools/ps_prompt_glyphs.py --selftest
       - run: python -I tools/pc_prompt_glyphs.py --selftest

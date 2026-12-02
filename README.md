@@ -54,6 +54,7 @@ On this card the frame waits on the title's processor work and on memory traffic
 - `Esc`: pause menu. `F2`, `F6` or `` ` ``: free the mouse cursor.
 - Mouse look (`./play.sh`, `VICTORY_KBM_PC=1`): a left click into the window captures the mouse, `F2` or `Esc` frees it. The mouse turns the camera as in a PC game: each frame's movement goes through the inverse of the title's stick curve. `VICTORY_MOUSE_SENS` scales it (base 0.065 degrees a pixel).
 - Key bindings: `config/native-keys.default.txt` (re-read while playing).
+- Optional [contextual native controls and nested Wayland cursor fixes](docs/native-controls-linux.md): `tools/play-native.sh`. Experimental; the standard launch profile is unchanged.
 
 ## Settings
 

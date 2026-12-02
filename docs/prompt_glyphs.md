@@ -59,7 +59,7 @@ require a verified UI integration point in the title, not a second archive
 read. InputIconV2's initializePress/initializeHold paths and device suffix
 selection are candidates, but no runtime hook is assumed here.
 
-Before deploying input changes on Tachibana, verify the following under both
+Before deploying input changes on a Linux test host, verify the following under both
 Series S and Series X with identical output and runtime flags:
 
 - Start with a connected pad, press a keyboard key before movie load, and
