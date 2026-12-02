@@ -90,6 +90,7 @@ Put them in `run.conf` or on the command line (`./run.sh play KEY=VAL`, `./play.
 | `VICTORY_MESH_ONE_DIM` | on | `0`: indirect mesh records multiplied by their y and z counts as before (sand and some terrain then render black) |
 | `VICTORY_TEXTURE_ROOM_PERCENT` | `86` | texture admission ceiling, % of the VRAM budget |
 | `VICTORY_AMBIENT_MOST` | `2.2` | most light from diffuse probes with ray tracing off |
+| `VICTORY_AMBIENT_ALPHA` | `1` | dust, smoke and glass indoors: their light volume is held to this multiple of the light around, so the walls' sky light does not turn them into white specks and haze (`0`: the title's own; with ray tracing off) |
 | `VICTORY_DSTORAGE_CACHE_MB` | `2048` (`run.sh`) | MiB of the title's decoded file reads kept and copied again when asked for again (`0`: none); about 6,700 a second come from it while the camera turns |
 | `VICTORY_RECORDS` | on | `0`: descriptor records off |
 | `VICTORY_STAND_IN_REMAKE` | auto | stand-in views made anew, not copied (auto: where the host's views are 64 bytes) |
