@@ -84,6 +84,8 @@ Put them in `run.conf` or on the command line (`./run.sh play KEY=VAL`, `./play.
 | `VICTORY_PORT_HEAP` | on | `0`: Windows heap instead of mimalloc |
 | `VICTORY_QUAD_BRANCHES` | on | `0`: no quad-wide pixel shader branches under WQM |
 | `VICTORY_EARLY_ALL` | off | `1`: prepare every pipeline when the title creates it (fewer hitches) |
+| `VICTORY_WARM_JOBS` | half the logical processors, at most 10, limited by memory | e.g. `16`: processes that prepare the pipelines (1 to 64) |
+| `VICTORY_WARM_SYNC` | off | `1`: each prepared pipeline's file is synced to the disk as it is written, as before (slower; a file a power cut leaves short is made again either way) |
 | `VICTORY_NAN_GUARD` | off | `1`: clamp NaN and infinite pixel colours (re-run `./run.sh shaders`) |
 | `VICTORY_EARLY_DEPTH` | off | `1`: early depth test on eligible pixel shaders (re-run `./run.sh shaders`) |
 | `VICTORY_SMART_BARRIERS` | off | `1`: a wait for work that only read before flushes no cache (write after read); about 20 % fewer frames of 100 ms or more in the camera sweep, still being play-tested |
