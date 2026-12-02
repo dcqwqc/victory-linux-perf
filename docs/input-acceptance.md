@@ -59,3 +59,11 @@ After the active session exits, rebuild the full victory executable from this br
 6. Check on-foot, vehicle, map, and pause-menu controls, then capture frame-time and input-latency measurements.
 
 Do not promote the profile to the global default or describe physical gameplay acceptance as complete until these checks pass.
+
+## Combined input-session candidate, 2026-12-02
+
+Integrates the contextual input branch with direct mouse mode and optical-camera routing. Movement and held button sources now release when entering a menu, map, or radial wheel, preserving only the actual held wheel opener. Native Esc releases capture; window deactivation and cancellation also release it. Ctrl and RightCtrl use their existing foot-specific duck priority. Inactive actions no longer qualify for raw-key fallback.
+
+The staged rockstar-tab-interaction.patch adds quick-equip and pickup fallbacks to the existing on-foot Tab binding without replacing the wheel opener. It is not applied to the live profile. The hammer prompt's exact active action is unverified, so the profile is a test candidate, not an accepted pickup fix.
+
+Thirteen extracted keyboard helper tests and three extracted direct-motion tests passed. These include strict context routing, release ownership, radial/menu transition neutralization, and validation of the staged full key profile. The full Windows executable and physical gameplay have not been tested from this combined branch. No restart or hot swap was performed.

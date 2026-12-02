@@ -62,9 +62,8 @@ pub(super) fn sensitivity() -> f32 {
 }
 
 fn direct_mouse() -> bool {
-    static DIRECT: LazyLock<bool> = LazyLock::new(|| {
-        std::env::var_os("VICTORY_MOUSE_DIRECT").is_some_and(|v| v == "1")
-    });
+    static DIRECT: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("VICTORY_MOUSE_DIRECT").is_some_and(|v| v == "1"));
     *DIRECT
 }
 
@@ -622,7 +621,12 @@ pub(in crate::modules) fn window_message(
         }
         wm::WM_SETFOCUS => acquire(hwnd),
         wm::WM_ACTIVATE if (wp as u16) != wm::WA_INACTIVE as u16 => acquire(hwnd),
+        wm::WM_ACTIVATE => release(hwnd),
         wm::WM_ACTIVATEAPP if wp == 0 => release(hwnd),
+        wm::WM_CANCELMODE => {
+            WANTED.store(false, Relaxed);
+            release(hwnd);
+        }
         wm::WM_KILLFOCUS | wm::WM_ENTERSIZEMOVE => release(hwnd),
         wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN => {
             WANTED.store(true, Relaxed);
@@ -855,9 +859,10 @@ pub(super) fn sample_for_frame(base: PadState) -> PadState {
     if window.is_null() || unsafe { wm::GetForegroundWindow() } != window {
         return base;
     }
-    let [right_x, right_y] = state
-        .motion
-        .sample_frame(Instant::now(), sensitivity(), invert_y(), direct_mouse());
+    let [right_x, right_y] =
+        state
+            .motion
+            .sample_frame(Instant::now(), sensitivity(), invert_y(), direct_mouse());
     if native_input() {
         let in_menu = victory_loader::keyboard_events::IN_MENU.load(Relaxed);
         let in_map = victory_loader::keyboard_events::IN_MAP.load(Relaxed);
@@ -976,7 +981,10 @@ mod tests {
         m.add(-2.0, 0.0, t0 + Duration::from_millis(50), true);
         let reversed = m.sample_frame(t0 + Duration::from_millis(80), 1.0, false, true);
         assert!(reversed[0] < -0.16);
-        assert_eq!(m.sample_frame(t0 + Duration::from_millis(120), 1.0, false, true), [0.0; 2]);
+        assert_eq!(
+            m.sample_frame(t0 + Duration::from_millis(120), 1.0, false, true),
+            [0.0; 2]
+        );
     }
 
     #[test]
@@ -986,7 +994,10 @@ mod tests {
         m.add(8.0, -4.0, t0, true);
         let first = m.sample_frame(t0 + Duration::from_millis(40), 1.0, false, true);
         m.add(0.0, 8.0, t0 + Duration::from_millis(41), true);
-        assert_eq!(m.sample_frame(t0 + Duration::from_millis(42), 1.0, false, true), first);
+        assert_eq!(
+            m.sample_frame(t0 + Duration::from_millis(42), 1.0, false, true),
+            first
+        );
         let next = m.sample_frame(t0 + Duration::from_millis(80), 1.0, false, true);
         assert!(next[1] < -0.16);
         assert_eq!(next[0], 0.0);

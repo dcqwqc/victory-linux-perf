@@ -538,6 +538,15 @@ fn classify_context(play: bool, map: bool, radial: bool, held: bool, optics: boo
     (map || (!play && !wheel && !optics), wheel)
 }
 
+fn reset_held_for_context(
+    menu_changed: bool,
+    map_changed: bool,
+    wheel: bool,
+    was_wheel: bool,
+) -> bool {
+    menu_changed || map_changed || (wheel && !was_wheel)
+}
+
 fn watch_menus(base: usize) {
     let mut play_ptr = 0usize;
     let mut map_move_ptr = 0usize;
@@ -548,6 +557,7 @@ fn watch_menus(base: usize) {
     let mut rad_tab_ptr = 0usize;
     let mut optics_actions = OpticsActions::default();
     let mut was_veh = false;
+    let mut was_wheel = false;
     loop {
         let ramp_running = STEER_RAMP.lock().unwrap_or_else(|p| p.into_inner()).active;
         std::thread::sleep(std::time::Duration::from_millis(if ramp_running {
@@ -621,7 +631,7 @@ fn watch_menus(base: usize) {
         {
             tracing::info!(target: "keyboard_events", menu, map, wheel, veh, optics_active = effective_optics_active, optics = effective_optics, "input context changed");
         }
-        if menu_changed {
+        if reset_held_for_context(menu_changed, map_changed, wheel, was_wheel) {
             WALKING.lock().unwrap_or_else(|p| p.into_inner()).clear();
             let keep = {
                 let mut hold = WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner());
@@ -643,6 +653,7 @@ fn watch_menus(base: usize) {
             retranslate_held(base, menu);
         }
         was_veh = veh;
+        was_wheel = wheel;
     }
 }
 
@@ -772,12 +783,11 @@ fn send_pad_event(object: usize, handler: Handler, source: u32, kind: u32, value
     unsafe { handler(object as *mut c_void, &ev) };
 }
 
-fn release_held_except(keep: Option<u32>) {
-    let target = *RELAY_TARGET.lock().unwrap_or_else(|p| p.into_inner());
-    let Some((object, handler)) = target else {
-        return;
-    };
-    let mut held = HELD.lock().unwrap_or_else(|p| p.into_inner());
+fn release_keys_except(
+    held: &mut Vec<HeldKey>,
+    keep: Option<u32>,
+    mut emit: impl FnMut(u32, u32, f32),
+) {
     let mut keys: Vec<u32> = Vec::new();
     for h in held.iter() {
         if Some(h.key) != keep && !keys.contains(&h.key) {
@@ -785,10 +795,19 @@ fn release_held_except(keep: Option<u32>) {
         }
     }
     for key in keys {
-        apply_release(&mut held, key, |src, kind, val| {
-            send_pad_event(object, handler, src, kind, val)
-        });
+        apply_release(held, key, &mut emit);
     }
+}
+
+fn release_held_except(keep: Option<u32>) {
+    let target = *RELAY_TARGET.lock().unwrap_or_else(|p| p.into_inner());
+    let Some((object, handler)) = target else {
+        return;
+    };
+    let mut held = HELD.lock().unwrap_or_else(|p| p.into_inner());
+    release_keys_except(&mut held, keep, |src, kind, val| {
+        send_pad_event(object, handler, src, kind, val)
+    });
 }
 
 fn retranslate_held(base: usize, in_menu: bool) {
@@ -1324,6 +1343,9 @@ fn active_action_without_pad_sources(base: usize, actions: &[u32]) -> bool {
         else {
             continue;
         };
+        if !action_active(action) {
+            continue;
+        }
         if read32(action + 4) == 0 || read(action + 8) == 0 {
             return true;
         }
@@ -1920,6 +1942,26 @@ r = INPUT_RELOAD",
         ] {
             assert!(parse_native_keys_checked(invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn menu_and_radial_entry_release_movement_without_releasing_wheel_opener() {
+        assert!(reset_held_for_context(true, false, false, false));
+        assert!(reset_held_for_context(false, true, false, false));
+        assert!(reset_held_for_context(false, false, true, false));
+        assert!(!reset_held_for_context(false, false, true, true));
+        let mut held = Vec::new();
+        let mut events = Vec::new();
+        apply_press(&mut held, 0x57, 0x3011, true, -1.0, |_, _, _| {});
+        apply_press(&mut held, 0x41, 0x3010, true, -1.0, |_, _, _| {});
+        apply_press(&mut held, 0x09, 0x3008, false, 1.0, |_, _, _| {});
+        release_keys_except(&mut held, Some(0x09), |s, k, v| events.push((s, k, v)));
+        assert_eq!(events, vec![(0x3011, 3, 0.0), (0x3010, 3, 0.0)]);
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].key, 0x09);
+        release_keys_except(&mut held, None, |s, k, v| events.push((s, k, v)));
+        assert!(held.is_empty());
+        assert_eq!(events.last(), Some(&(0x3008, 11, 0.0)));
     }
 
     #[test]
