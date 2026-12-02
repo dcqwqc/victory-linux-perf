@@ -67,3 +67,9 @@ Integrates the contextual input branch with direct mouse mode and optical-camera
 The staged rockstar-tab-interaction.patch adds quick-equip and pickup fallbacks to the existing on-foot Tab binding without replacing the wheel opener. It is not applied to the live profile. The hammer prompt's exact active action is unverified, so the profile is a test candidate, not an accepted pickup fix.
 
 Thirteen extracted keyboard helper tests and three extracted direct-motion tests passed. These include strict context routing, release ownership, radial/menu transition neutralization, and validation of the staged full key profile. The full Windows executable and physical gameplay have not been tested from this combined branch. No restart or hot swap was performed.
+
+## Gameplay rejection and rollback — 2026-12-02
+
+The deployed combined candidate 0254ef2 (SHA256 d751cc54df904fdca2061ac4ff43ea78c94a34531cc0b1bedfe20c6c21a97842) was rejected after the player reported no working keys. Passing helper tests and successful compilation did not establish runtime input acceptance. Exclusive keyboard ownership may swallow events when translation fails; the live logs lack the action-level evidence needed to establish the exact cause. Do not promote this candidate.
+
+Restored the preceding 05e0138 executable (SHA256 476d8b9be522732912780687a332932897fe94ad436bc006cbf2aac6ab17c654) and its matching key profile. Confirmed running executable identity and mapped workspace 2. Gameplay confirmation remains pending. Save snapshots before and after stopping the rejected build passed integrity checks. No save rollback was performed. The binocular, menu, crouch, and interaction fixes from the rejected build are no longer deployed.
