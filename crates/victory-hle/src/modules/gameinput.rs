@@ -130,6 +130,22 @@ pub(crate) fn cursor_locked() -> bool {
     CURSOR_LOCKED.load(Ordering::Relaxed)
 }
 
+#[cfg(windows)]
+pub(crate) fn mouse_look_available() -> bool {
+    pc_kbm() && !mouse::enabled()
+}
+
+#[cfg(windows)]
+pub(crate) fn pc_scroll(_delta: i16) {}
+
+#[cfg(windows)]
+pub(crate) fn clear_pc_scroll() {}
+
+#[cfg(windows)]
+pub(crate) fn take_clip_pending() -> bool {
+    false
+}
+
 /// Parses an opt-in boolean environment variable (`1`, `true`, `yes`, `on`,
 /// ignoring surrounding whitespace and ASCII case).
 fn parse_env_flag(value: &str) -> bool {
@@ -1784,6 +1800,11 @@ pub(crate) fn module() -> HleModule {
             address: GameInputCreate as *const () as usize,
         }],
     }
+}
+
+#[cfg(windows)]
+pub(super) fn prompt_pad_connected() -> bool {
+    host::prompt_pad_connected()
 }
 
 /// Host input: XInput pads, the keyboard while our process has focus.
