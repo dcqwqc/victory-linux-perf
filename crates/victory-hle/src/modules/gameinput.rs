@@ -691,6 +691,18 @@ struct PadState {
     right_y: f32,
 }
 
+#[cfg(any(windows, test))]
+fn prompt_pad_activity(pad: PadState, previous: PadState) -> bool {
+    let moved = |value: f32, old: f32| value.abs() >= 0.30 && (value - old).abs() >= 0.15;
+    pad.buttons & !previous.buttons != 0
+        || moved(pad.left_trigger, previous.left_trigger)
+        || moved(pad.right_trigger, previous.right_trigger)
+        || moved(pad.left_x, previous.left_x)
+        || moved(pad.left_y, previous.left_y)
+        || moved(pad.right_x, previous.right_x)
+        || moved(pad.right_y, previous.right_y)
+}
+
 /// One key held down: scan code (0xE0xx when extended), character, key.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -1078,6 +1090,10 @@ impl RadialScroll {
 
 struct State {
     slots: [Slot; DEVICES],
+    #[cfg(windows)]
+    prompt_pads: [Option<PadState>; PADS],
+    #[cfg(windows)]
+    prompt_mouse: PadState,
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
     pending: Vec<Event>,
@@ -1151,6 +1167,10 @@ impl Hub {
             one_pad,
             state: Mutex::new(State {
                 slots: Default::default(),
+                #[cfg(windows)]
+                prompt_pads: Default::default(),
+                #[cfg(windows)]
+                prompt_mouse: PadState::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
@@ -1272,8 +1292,31 @@ impl State {
         #[allow(unused_mut)]
         let mut keys = keys;
         #[cfg(windows)]
+        let mouse_activity;
+        #[cfg(windows)]
         let stand_in = if mouse::native_input() {
             let nm = mouse::read_native();
+            let mouse_sample = PadState {
+                buttons: u32::from(nm.buttons),
+                right_x: nm.stick[0],
+                right_y: nm.stick[1],
+                ..Default::default()
+            };
+            mouse_activity = prompt_pad_activity(mouse_sample, self.prompt_mouse)
+                || !nm.wheel.is_empty()
+                || nm
+                    .raw
+                    .0
+                    .unsigned_abs()
+                    .saturating_add(nm.raw.1.unsigned_abs())
+                    >= 4;
+            self.prompt_mouse = mouse_sample;
+            if !nm.focused {
+                self.wheel_hold.clear();
+                self.radial_scroll.clear();
+                self.menu_stepper.clear();
+                self.wheel_stick.clear();
+            }
             let in_menu = victory_loader::keyboard_events::IN_MENU.load(Ordering::Relaxed);
             let in_map = victory_loader::keyboard_events::IN_MAP.load(Ordering::Relaxed);
             let in_wheel = victory_loader::keyboard_events::IN_WHEEL.load(Ordering::Relaxed);
@@ -1369,8 +1412,13 @@ impl State {
             }
             pad
         } else if mouse::enabled() {
-            self.steer.smooth(mouse::read(&keys), now, key_steer_ms())
+            let mouse_sample = mouse::read(&keys);
+            mouse_activity = prompt_pad_activity(mouse_sample, self.prompt_mouse);
+            self.prompt_mouse = mouse_sample;
+            self.steer.smooth(mouse_sample, now, key_steer_ms())
         } else {
+            mouse_activity = prompt_pad_activity(mouse, self.prompt_mouse);
+            self.prompt_mouse = mouse;
             self.steer
                 .smooth(merged(fallback(&keys), mouse), now, key_steer_ms())
         };
@@ -1378,6 +1426,35 @@ impl State {
         let stand_in = self
             .steer
             .smooth(merged(fallback(&keys), mouse), now, key_steer_ms());
+        #[cfg(windows)]
+        {
+            let previous_keys = self.slots[KEYBOARD]
+                .history
+                .back()
+                .and_then(|reading| match &reading.value {
+                    Value::Keys(keys) => Some(keys.as_slice()),
+                    _ => None,
+                })
+                .unwrap_or(&[]);
+            let new_key = keys.iter().any(|key| {
+                !previous_keys
+                    .iter()
+                    .any(|old| old.virtual_key == key.virtual_key)
+            });
+            let pad_activity = pads
+                .iter()
+                .zip(self.prompt_pads.iter())
+                .any(|(pad, previous)| {
+                    let Some(pad) = pad else {
+                        return false;
+                    };
+                    prompt_pad_activity(*pad, previous.unwrap_or_default())
+                });
+            self.prompt_pads = pads;
+            if (new_key || mouse_activity || pad_activity) && host::focused() {
+                super::glyphs::note_activity(new_key || mouse_activity, pad_activity);
+            }
+        }
         if one_pad {
             let pad = pads.into_iter().flatten().fold(stand_in, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
@@ -2577,7 +2654,7 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         foreground_window().is_some()
     }
 
@@ -2646,6 +2723,31 @@ mod tests {
     use crate::HostPolicy;
     use victory_loader::Provenance;
     use victory_pe::ImportSymbol;
+
+    #[test]
+    fn prompt_activity_ignores_drift_and_button_release() {
+        let idle = PadState::default();
+        let pressed = PadState { buttons: A, ..idle };
+        assert!(prompt_pad_activity(pressed, idle));
+        assert!(!prompt_pad_activity(pressed, pressed));
+        assert!(!prompt_pad_activity(idle, pressed));
+        let drift = PadState {
+            right_x: 0.12,
+            ..idle
+        };
+        assert!(!prompt_pad_activity(drift, idle));
+        let moved = PadState {
+            right_x: 0.55,
+            ..idle
+        };
+        assert!(prompt_pad_activity(moved, drift));
+        let jitter = PadState {
+            right_x: 0.58,
+            ..idle
+        };
+        assert!(!prompt_pad_activity(jitter, moved));
+        assert!(!prompt_pad_activity(idle, moved));
+    }
 
     #[test]
     fn a_pads_dead_zone_silences_rest_offset_and_keeps_full_travel() {

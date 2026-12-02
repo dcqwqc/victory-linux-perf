@@ -318,7 +318,49 @@ pub static OPTICS_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 pub static IN_VEHICLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// On-foot walk modifier (scales LX/LY to [`WALK_SCALE`]; auto-clears in menus/vehicles).
-static WALKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[derive(Default)]
+struct WalkModifier {
+    toggled: bool,
+    held: Vec<u32>,
+}
+
+impl WalkModifier {
+    fn active(&self) -> bool {
+        self.toggled || !self.held.is_empty()
+    }
+
+    fn press(&mut self, key: u32, action: u32) -> bool {
+        match action {
+            WALK_TOGGLE => self.toggled = !self.toggled,
+            WALK_HOLD => {
+                if !self.held.contains(&key) {
+                    self.held.push(key);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn release(&mut self, key: u32) -> bool {
+        if let Some(index) = self.held.iter().position(|&held| held == key) {
+            self.held.swap_remove(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear(&mut self) {
+        self.toggled = false;
+        self.held.clear();
+    }
+}
+
+static WALKING: std::sync::Mutex<WalkModifier> = std::sync::Mutex::new(WalkModifier {
+    toggled: false,
+    held: Vec::new(),
+});
 
 /// Currently held wheel-open key `(vk, pressed_at, activation_delay)`.
 static WHEEL_HOLD: std::sync::Mutex<Option<(u32, std::time::Instant, std::time::Duration)>> =
@@ -574,7 +616,7 @@ fn watch_menus(base: usize) {
             tracing::info!(target: "keyboard_events", menu, map, wheel, veh, optics_active = effective_optics_active, optics = effective_optics, "input context changed");
         }
         if menu_changed {
-            WALKING.store(false, Ordering::Relaxed);
+            WALKING.lock().unwrap_or_else(|p| p.into_inner()).clear();
             let keep = {
                 let mut hold = WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner());
                 if wheel {
@@ -588,7 +630,7 @@ fn watch_menus(base: usize) {
             release_held_except(keep);
         } else if veh != was_veh {
             if veh {
-                WALKING.store(false, Ordering::Relaxed);
+                WALKING.lock().unwrap_or_else(|p| p.into_inner()).clear();
             } else {
                 STEER_RAMP.lock().unwrap_or_else(|p| p.into_inner()).reset();
             }
@@ -1115,7 +1157,7 @@ unsafe fn translate(me: &Relay, e: &Event) -> bool {
                     .set_target(value, std::time::Instant::now(), SteerRamp::configured_ms())
             } else if !in_menu
                 && !in_veh
-                && WALKING.load(Ordering::Relaxed)
+                && WALKING.lock().unwrap_or_else(|p| p.into_inner()).active()
                 && matches!(source, 0x3010 | 0x3011)
             {
                 value * WALK_SCALE
@@ -1134,6 +1176,29 @@ unsafe fn translate(me: &Relay, e: &Event) -> bool {
         unsafe { (me.handler)(me.object, &ev) };
     };
     let mut held = HELD.lock().unwrap_or_else(|p| p.into_inner());
+    if e.kind == 11 {
+        {
+            let mut hold = WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner());
+            if hold.is_some_and(|(held_key, _, _)| held_key == key) {
+                *hold = None;
+                IN_WHEEL.store(false, Ordering::Relaxed);
+            }
+        }
+        let walk_released = WALKING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .release(key);
+        apply_release(&mut held, key, send);
+        if walk_released {
+            for src in [0x3010u32, 0x3011] {
+                let value = axis_value(&held, src);
+                if value.abs() > 1e-4 {
+                    send(src, 3, value);
+                }
+            }
+        }
+        return false;
+    }
     if actions.is_empty() && !strict && !has_entry {
         if let Some(source) = arrow_dpad_source(key) {
             match e.kind {
@@ -1144,32 +1209,24 @@ unsafe fn translate(me: &Relay, e: &Event) -> bool {
             return false;
         }
     }
-    if !in_menu && !in_veh {
-        if actions.first().copied() == Some(WALK_TOGGLE) {
-            if e.kind == 7 {
-                let walking = !WALKING.load(Ordering::Relaxed);
-                WALKING.store(walking, Ordering::Relaxed);
-                for src in [0x3010u32, 0x3011] {
-                    let value = axis_value(&held, src);
-                    if value.abs() > 1e-4 {
-                        send(src, 3, value);
-                    }
-                }
+    if e.kind == 7
+        && !in_menu
+        && !in_veh
+        && !held.iter().any(|h| h.key == key)
+        && actions.first().is_some_and(|&action| {
+            WALKING
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .press(key, action)
+        })
+    {
+        for src in [0x3010u32, 0x3011] {
+            let value = axis_value(&held, src);
+            if value.abs() > 1e-4 {
+                send(src, 3, value);
             }
-            return false;
         }
-        if actions.first().copied() == Some(WALK_HOLD) {
-            if matches!(e.kind, 7 | 11) {
-                WALKING.store(e.kind == 7, Ordering::Relaxed);
-                for src in [0x3010u32, 0x3011] {
-                    let value = axis_value(&held, src);
-                    if value.abs() > 1e-4 {
-                        send(src, 3, value);
-                    }
-                }
-            }
-            return false;
-        }
+        return false;
     }
     match e.kind {
         7 => {
@@ -1236,17 +1293,6 @@ unsafe fn translate(me: &Relay, e: &Event) -> bool {
             if strict && active_action_without_pad_sources(base, &actions) {
                 return true;
             }
-            false
-        }
-        11 => {
-            {
-                let mut hold = WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner());
-                if hold.is_some_and(|(held_key, _, _)| held_key == key) {
-                    *hold = None;
-                    IN_WHEEL.store(false, Ordering::Relaxed);
-                }
-            }
-            apply_release(&mut held, key, send);
             false
         }
         _ => false,
@@ -1703,6 +1749,45 @@ H@foot = INPUT_PICKUP
         assert!(owners.is_empty());
         assert_eq!(key_route(&mut owners, 0x52, 7, false), KeyRoute::Raw);
         assert_eq!(key_route(&mut owners, 0x52, 11, false), KeyRoute::Raw);
+    }
+
+    #[test]
+    fn translated_release_uses_original_source_after_live_remap() {
+        let key = b'W' as u32;
+        let mut held = Vec::new();
+        let mut events = Vec::new();
+        let mut emit = |source, kind, value| events.push((source, kind, value));
+        apply_press(&mut held, key, 0x3011, true, -1.0, &mut emit);
+        let removed = parse_native_keys("E = INPUT_CONTEXT");
+        let remapped = parse_native_keys("W = VERTEX_WALK_HOLD");
+        assert!(context_actions(&removed, key, false, false, true).is_empty());
+        assert_eq!(
+            context_actions(&remapped, key, false, false, true),
+            vec![WALK_HOLD]
+        );
+        apply_release(&mut held, key, &mut emit);
+        assert!(held.is_empty());
+        assert_eq!(events, vec![(0x3011, 3, -1.0), (0x3011, 3, 0.0)]);
+    }
+
+    #[test]
+    fn walk_hold_ownership_survives_remap_and_independent_holds() {
+        let mut walk = WalkModifier::default();
+        assert!(walk.press(0xa5, WALK_HOLD));
+        assert!(walk.press(0xa4, WALK_HOLD));
+        assert!(walk.active());
+        assert!(!walk.release(b'W' as u32));
+        assert!(walk.release(0xa5));
+        assert!(walk.active());
+        assert!(walk.release(0xa4));
+        assert!(!walk.active());
+        assert!(walk.press(b'N' as u32, WALK_TOGGLE));
+        assert!(walk.press(0xa5, WALK_HOLD));
+        assert!(walk.release(0xa5));
+        assert!(walk.active());
+        walk.clear();
+        assert!(!walk.active());
+        assert!(!walk.release(0xa5));
     }
 
     #[test]
