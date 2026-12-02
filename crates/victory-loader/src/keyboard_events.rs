@@ -55,6 +55,20 @@ struct Relay {
 
 static SEEN: AtomicU64 = AtomicU64::new(0);
 static TAKEN: AtomicU64 = AtomicU64::new(0);
+fn input_audit(line: std::fmt::Arguments<'_>) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    static FILE: std::sync::LazyLock<std::sync::Mutex<Option<std::fs::File>>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(
+            std::env::var_os("VICTORY_INPUT_AUDIT")
+                .and_then(|path| std::fs::File::create(path).ok())
+        ));
+    if COUNT.fetch_add(1, Ordering::Relaxed) >= 192 { return; }
+    use std::io::Write;
+    if let Some(file) = FILE.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
 
 unsafe extern "system" fn relay(me: *mut c_void, event: *const Event) {
     // SAFETY: `me` is our leaked `Relay`; `event` the title's, for this call.
@@ -76,6 +90,10 @@ unsafe extern "system" fn relay(me: *mut c_void, event: *const Event) {
     // SAFETY: as above.
     let after = unsafe { count.read_volatile() };
     let took = after != before;
+    if n <= 80 {
+        input_audit(format_args!("raw event {n}: kind={} accepted={took}", e.kind));
+    }
+
     let taken = if took { TAKEN.fetch_add(1, Ordering::Relaxed) + 1 } else { TAKEN.load(Ordering::Relaxed) };
     if n <= 64 || n.is_power_of_two() {
         tracing::info!(target: "keyboard_events", n, taken, took, source = format_args!("{:#x}", e.source), key = format_args!("{:#x}", e.source >> 8), kind = e.kind, value = e.value, "keyboard event to the title's buffer");
@@ -94,6 +112,27 @@ type KeyEntry = (u32, Vec<u32>, Vec<u32>);
 
 /// The keys' actions: from `VICTORY_NATIVE_KEYS` (read again when the file changes, looked at at
 /// most once a second) or `VICTORY_KEY_ACTIONS`.
+fn context_actions(
+    entries: &[KeyEntry],
+    key: u32,
+    menu: bool,
+    vehicle: bool,
+) -> Vec<u32> {
+    let regular = entries.iter().find(|(k, _, _)| *k == key);
+    if menu {
+        return regular
+            .map(|(_, _, menu)| menu.clone())
+            .unwrap_or_default();
+    }
+    let contextual = key | if vehicle { 0x100 } else { 0x200 };
+    entries
+        .iter()
+        .find(|(k, _, _)| *k == contextual)
+        .or(regular)
+        .map(|(_, play, _)| play.clone())
+        .unwrap_or_default()
+}
+
 struct KeyMap {
     file: Option<std::path::PathBuf>,
     modified: Option<std::time::SystemTime>,
@@ -168,7 +207,55 @@ pub static IN_VEHICLE: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 static OPTICS_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// On-foot walk modifier (scales LX/LY to [`WALK_SCALE`]; auto-clears in menus/vehicles).
-static WALKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[derive(Default)]
+struct WalkModifier {
+    toggled: bool,
+    pressed: Vec<u32>,
+    held: Vec<u32>,
+}
+
+impl WalkModifier {
+    fn active(&self) -> bool {
+        self.toggled || !self.held.is_empty()
+    }
+
+    fn press(&mut self, key: u32, action: u32) -> bool {
+        if self.pressed.contains(&key) {
+            return true;
+        }
+        match action {
+            WALK_TOGGLE => self.toggled = !self.toggled,
+            WALK_HOLD => self.held.push(key),
+            _ => return false,
+        }
+        self.pressed.push(key);
+        true
+    }
+
+    fn release(&mut self, key: u32) -> bool {
+        if let Some(index) = self.pressed.iter().position(|&pressed| pressed == key) {
+            self.pressed.swap_remove(index);
+        }
+        if let Some(index) = self.held.iter().position(|&held| held == key) {
+            self.held.swap_remove(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn clear(&mut self) {
+        self.toggled = false;
+        self.pressed.clear();
+        self.held.clear();
+    }
+}
+
+static WALKING: std::sync::Mutex<WalkModifier> = std::sync::Mutex::new(WalkModifier {
+    toggled: false,
+    pressed: Vec::new(),
+    held: Vec::new(),
+});
 
 /// Currently held wheel-open key `(vk, pressed_at, activation_delay)`.
 static WHEEL_HOLD: std::sync::Mutex<Option<(u32, std::time::Instant, std::time::Duration)>> =
@@ -305,6 +392,12 @@ fn classify_context(play: bool, map: bool, radial: bool, held: bool, optics: boo
 
 /// Keeps [`IN_MENU`], [`IN_MAP`], [`IN_WHEEL`], and [`IN_VEHICLE`] current, drives smooth vehicle
 /// steering ramps, and cleanly updates held keys across context switches.
+static FOCUS_RESET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn request_focus_reset() {
+    FOCUS_RESET.store(true, Ordering::Release);
+}
+
 fn watch_menus(base: usize) {
     let mut play_ptr = 0usize;
     let mut map_move_ptr = 0usize;
@@ -315,10 +408,20 @@ fn watch_menus(base: usize) {
     let mut rad_tab_ptr = 0usize;
     let mut optics_actions = OpticsActions::default();
     let mut was_veh = false;
+    let mut was_wheel = false;
     loop {
         let ramp_running = STEER_RAMP.lock().unwrap_or_else(|p| p.into_inner()).active;
         std::thread::sleep(std::time::Duration::from_millis(if ramp_running { 16 } else { 50 }));
         let now = std::time::Instant::now();
+        if FOCUS_RESET.swap(false, Ordering::AcqRel) {
+            WALKING.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            STEER_RAMP.lock().unwrap_or_else(|p| p.into_inner()).reset();
+            release_held_except(None);
+            IN_WHEEL.store(false, Ordering::Relaxed);
+            input_audit(format_args!("focus loss: translated inputs neutralized"));
+            continue;
+        }
         if ramp_running {
             let next_lx = STEER_RAMP.lock().unwrap_or_else(|p| p.into_inner()).tick(now);
             if let Some(val) = next_lx {
@@ -351,22 +454,24 @@ fn watch_menus(base: usize) {
         if menu_changed || map_changed || wheel_changed || optics_changed {
             tracing::info!(target: "keyboard_events", menu, map, wheel, veh, optics, "input context changed");
         }
-        if menu_changed {
-            WALKING.store(false, Ordering::Relaxed);
-            if !wheel_hold_active(now) {
-                *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = None;
-                STEER_RAMP.lock().unwrap_or_else(|p| p.into_inner()).reset();
-                release_all_held();
-            }
+        if menu_changed || map_changed || (wheel && !was_wheel) {
+            WALKING.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            let keep = {
+                let mut hold = WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner());
+                if wheel { hold.as_ref().map(|(key, _, _)| *key) } else { *hold = None; None }
+            };
+            STEER_RAMP.lock().unwrap_or_else(|p| p.into_inner()).reset();
+            release_held_except(keep);
         } else if veh != was_veh {
             if veh {
-                WALKING.store(false, Ordering::Relaxed);
+                WALKING.lock().unwrap_or_else(|p| p.into_inner()).clear();
             } else {
                 STEER_RAMP.lock().unwrap_or_else(|p| p.into_inner()).reset();
             }
             retranslate_held(base, menu);
         }
         was_veh = veh;
+        was_wheel = wheel;
     }
 }
 
@@ -466,14 +571,31 @@ fn send_pad_event(object: usize, handler: Handler, source: u32, kind: u32, value
 }
 
 /// Releases all held translated pad sources (e.g. when entering/exiting a menu so movement doesn't stick).
-fn release_all_held() {
-    let target = *RELAY_TARGET.lock().unwrap_or_else(|p| p.into_inner());
-    let Some((object, handler)) = target else { return };
-    let mut held = HELD.lock().unwrap_or_else(|p| p.into_inner());
-    let keys: Vec<u32> = held.iter().map(|h| h.key).collect();
-    for k in keys {
-        apply_release(&mut held, k, |src, kind, val| send_pad_event(object, handler, src, kind, val));
+fn release_keys_except(
+    held: &mut Vec<HeldKey>,
+    keep: Option<u32>,
+    mut emit: impl FnMut(u32, u32, f32),
+) {
+    let mut keys: Vec<u32> = Vec::new();
+    for h in held.iter() {
+        if Some(h.key) != keep && !keys.contains(&h.key) {
+            keys.push(h.key);
+        }
     }
+    for key in keys {
+        apply_release(held, key, &mut emit);
+    }
+}
+
+fn release_held_except(keep: Option<u32>) {
+    let target = *RELAY_TARGET.lock().unwrap_or_else(|p| p.into_inner());
+    let Some((object, handler)) = target else {
+        return;
+    };
+    let mut held = HELD.lock().unwrap_or_else(|p| p.into_inner());
+    release_keys_except(&mut held, keep, |src, kind, val| {
+        send_pad_event(object, handler, src, kind, val)
+    });
 }
 
 /// Re-evaluates held keys when play context changes (e.g. holding W while getting into a car).
@@ -492,9 +614,8 @@ fn retranslate_held(base: usize, in_menu: bool) {
     }
     let map = KEY_MAP.lock().unwrap_or_else(|p| p.into_inner());
     for key in keys {
-        let Some((_, play, menu)) = map.entries.iter().find(|(k, _, _)| *k == key) else { continue };
-        let actions: Vec<u32> = if in_menu { menu.iter().chain(play.iter()).copied().collect() } else { play.clone() };
-        let Some((_, new_sources)) = resolve_active_sources(base, &actions) else { continue };
+        let actions = context_actions(&map.entries, key, in_menu, IN_VEHICLE.load(Ordering::Relaxed));
+        let new_sources = resolve_active_sources(base, &actions).map(|(_, sources)| sources).unwrap_or_default();
         let old_sources: Vec<(u32, bool, f32)> =
             held.iter().filter(|h| h.key == key).map(|h| (h.source, h.axis, h.value)).collect();
         let same = old_sources.len() == new_sources.len()
@@ -573,12 +694,25 @@ fn key_code(name: &str) -> Option<u32> {
 /// `native-keys.txt`: lines `KEY = INPUT_ACTION, ... | INPUT_MENU_ACTION, ...` ('#' comments);
 /// the actions after `|` are for menus only.
 fn parse_native_keys(text: &str) -> Vec<KeyEntry> {
-    let ids = |s: &str| -> Vec<u32> { s.split(',').map(str::trim).filter(|a| !a.is_empty()).map(joaat).collect() };
+    let ids = |s: &str| -> Vec<u32> {
+        s.split(',')
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(joaat)
+            .collect()
+    };
     text.lines()
         .map(|l| l.split('#').next().unwrap_or(""))
         .filter_map(|l| {
             let (key, actions) = l.split_once('=')?;
-            let key = key_code(key)?;
+            let (key, context) = key.trim().split_once('@').unwrap_or((key.trim(), ""));
+            let context = match context.trim().to_ascii_lowercase().as_str() {
+                "" => 0,
+                "vehicle" => 0x100,
+                "foot" => 0x200,
+                _ => return None,
+            };
+            let key = key_code(key)? | context;
             let (play, menu) = actions.split_once('|').unwrap_or((actions, ""));
             let (play, menu) = (ids(play), ids(menu));
             (!play.is_empty() || !menu.is_empty()).then_some((key, play, menu))
@@ -682,20 +816,47 @@ fn resolve_active_sources(base: usize, actions: &[u32]) -> Option<(u32, Vec<(u32
 /// On the title's thread, inside the keyboard's event broadcast.
 unsafe fn translate(me: &Relay, e: &Event) {
     let key = e.source >> 8;
-    let (play, menu) = {
+    if e.kind == 11 {
+        {
+            let mut hold = WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner());
+            if hold.is_some_and(|(k, _, _)| k == key) {
+                *hold = None;
+                IN_WHEEL.store(false, Ordering::Relaxed);
+            }
+        }
+        let mut held = HELD.lock().unwrap_or_else(|p| p.into_inner());
+        let walk_changed = {
+            let mut walk = WALKING.lock().unwrap_or_else(|p| p.into_inner());
+            let before = walk.active();
+            walk.release(key);
+            before != walk.active()
+        };
+        let vehicle = IN_VEHICLE.load(Ordering::Relaxed);
+        let walking = WALKING.lock().unwrap_or_else(|p| p.into_inner()).active();
+        let send = |src, kind, value| {
+            let value = if kind == 3 && vehicle && src == 0x3010 {
+                STEER_RAMP.lock().unwrap_or_else(|p| p.into_inner()).set_target(
+                    value, std::time::Instant::now(), SteerRamp::configured_ms())
+            } else if kind == 3 && walking && matches!(src, 0x3010 | 0x3011) {
+                value * WALK_SCALE
+            } else { value };
+            send_pad_event(me.object as usize, me.handler, src, kind, value);
+        };
+        apply_release(&mut held, key, send);
+        if walk_changed {
+            for src in [0x3010u32, 0x3011] {
+                let value = axis_value(&held, src);
+                if value.abs() > 1e-4 { send(src, 3, value); }
+            }
+        }
+        return;
+    }
+    let entries = {
         let mut map = KEY_MAP.lock().unwrap_or_else(|p| p.into_inner());
         if e.kind == 7 {
             map.refresh();
         }
-        if let Some((_, play, menu)) = map.entries.iter().find(|(k, _, _)| *k == key) {
-            (play.clone(), menu.clone())
-        } else if arrow_dpad_source(key).is_some() {
-            // Arrow keys are a fixed controller D-pad mapping; unlike normal
-            // keys they do not need an action-list entry to resolve.
-            (Vec::new(), Vec::new())
-        } else {
-            return;
-        }
+        map.entries.clone()
     };
     let base = IMAGE.load(Ordering::Relaxed);
     if base == 0 {
@@ -710,8 +871,8 @@ unsafe fn translate(me: &Relay, e: &Event) {
     let optics = !playing && !map && OpticsActions::default().active(base);
     let (in_menu, _) = classify_context(playing, map, radial, wheel_hold_active(std::time::Instant::now()), optics);
     // In play only the play actions; in a menu the menu actions first.
-    let actions: Vec<u32> = if in_menu { menu.iter().chain(play.iter()).copied().collect() } else { play };
-    let in_veh = !in_menu && IN_VEHICLE.load(Ordering::Relaxed);
+    let in_veh = !in_menu && action_active(find_action(base, VEH_ACCEL_ACTION, &mut 0));
+    let actions = context_actions(&entries, key, in_menu, in_veh);
     let send = |source: u32, kind: u32, value: f32| {
         let final_val = if kind == 3 {
             if in_veh && source == 0x3010 {
@@ -720,7 +881,7 @@ unsafe fn translate(me: &Relay, e: &Event) {
                     std::time::Instant::now(),
                     SteerRamp::configured_ms(),
                 )
-            } else if !in_menu && !in_veh && WALKING.load(Ordering::Relaxed) && matches!(source, 0x3010 | 0x3011) {
+            } else if !in_menu && !in_veh && WALKING.lock().unwrap_or_else(|p| p.into_inner()).active() && matches!(source, 0x3010 | 0x3011) {
                 value * WALK_SCALE
             } else {
                 value
@@ -741,32 +902,23 @@ unsafe fn translate(me: &Relay, e: &Event) {
         }
         return;
     }
-    // Handle Vertex Walk meta-actions (on-foot speed scaling for LX/LY).
-    if !in_menu && !in_veh {
-        if actions.first().copied() == Some(WALK_TOGGLE) {
-            if e.kind == 7 {
-                let walking = !WALKING.load(Ordering::Relaxed);
-                WALKING.store(walking, Ordering::Relaxed);
-                for src in [0x3010u32, 0x3011] {
-                    let v = axis_value(&held, src);
-                    if v.abs() > 1e-4 {
-                        send(src, 3, v);
+    if e.kind == 7 && !in_menu && !in_veh {
+        if let Some(action) = actions.first().copied() {
+            let (handled, changed) = {
+                let mut walk = WALKING.lock().unwrap_or_else(|p| p.into_inner());
+                let before = walk.active();
+                let handled = walk.press(key, action);
+                (handled, before != walk.active())
+            };
+            if handled {
+                if changed {
+                    for src in [0x3010u32, 0x3011] {
+                        let value = axis_value(&held, src);
+                        if value.abs() > 1e-4 { send(src, 3, value); }
                     }
                 }
+                return;
             }
-            return;
-        }
-        if actions.first().copied() == Some(WALK_HOLD) {
-            if matches!(e.kind, 7 | 11) {
-                WALKING.store(e.kind == 7, Ordering::Relaxed);
-                for src in [0x3010u32, 0x3011] {
-                    let v = axis_value(&held, src);
-                    if v.abs() > 1e-4 {
-                        send(src, 3, v);
-                    }
-                }
-            }
-            return;
         }
     }
     match e.kind {
@@ -823,6 +975,10 @@ unsafe fn translate(me: &Relay, e: &Event) {
                     ));
                 }
                 let (source, value) = (sources[0].0, sources[0].2);
+                if matches!(key, 0x57 | 0x41 | 0x53 | 0x44 | 0xa2 | 0xa3 | 0x09 | 0x1b) {
+                    input_audit(format_args!("action key={key:#x} action={id:#x} source={source:#x} menu={in_menu} vehicle={in_veh}"));
+                }
+
                 let chord = sources.len();
                 apply_press_many(&mut held, key, &sources, send);
                 static SAID: AtomicU64 = AtomicU64::new(0);
@@ -830,16 +986,6 @@ unsafe fn translate(me: &Relay, e: &Event) {
                     tracing::info!(target: "keyboard_events", key = format_args!("{key:#x}"), action = format_args!("{id:#010x}"), source = format_args!("{source:#x}"), chord, value, "key sent as its active action's pad source");
                 }
             }
-        }
-        11 => {
-            {
-                let mut wh = WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner());
-                if wh.is_some_and(|(k, _, _)| k == key) {
-                    *wh = None;
-                    IN_WHEEL.store(false, Ordering::Relaxed);
-                }
-            }
-            apply_release(&mut held, key, send);
         }
         _ => {}
     }
@@ -1076,6 +1222,7 @@ unsafe fn hook_activation(base: usize) {
 
 /// Starts the subscriber thread when `VICTORY_KEYBOARD_EVENTS` is `1` or `log`.
 pub fn start(base: usize) {
+    input_audit(format_args!("input subsystem started; raw forwarding retained"));
     IMAGE.store(base, Ordering::Relaxed);
     if let Some(file) = std::env::var_os("VICTORY_NATIVE_KEYS") {
         let mut map = KEY_MAP.lock().unwrap_or_else(|p| p.into_inner());
@@ -1153,6 +1300,51 @@ pub fn start(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_event_survives_unavailable_translation() {
+        unsafe extern "system" fn receive(object: *mut c_void, _: *const Event) {
+            unsafe {
+                let count = (object as usize + BUFFER_COUNT) as *mut u16;
+                *count += 1;
+            }
+        }
+        assert_eq!(IMAGE.load(Ordering::Relaxed), 0);
+        let mut buffer = vec![0u64; BUFFER_COUNT / 8 + 1];
+        let mut relay_state = Relay { object: buffer.as_mut_ptr().cast(), handler: receive, forward: true };
+        let press = Event { source: 0x57 << 8, kind: 7, extra: 0, value: 1.0 };
+        let release = Event { source: 0x57 << 8, kind: 11, extra: 0, value: 0.0 };
+        unsafe {
+            relay((&mut relay_state as *mut Relay).cast(), &press);
+            relay((&mut relay_state as *mut Relay).cast(), &release);
+        }
+        assert_eq!(buffer[BUFFER_COUNT / 8] & 0xffff, 2);
+    }
+
+    #[test]
+    fn contextual_duck_and_menu_bindings_preserve_separate_actions() {
+        let map = parse_native_keys("Ctrl = INPUT_VEH_DUCK | INPUT_FRONTEND_RS
+Ctrl@foot = INPUT_DUCK
+Ctrl@vehicle = INPUT_VEH_DUCK");
+        assert_eq!(context_actions(&map, 0xa2, false, false), vec![joaat("INPUT_DUCK")]);
+        assert_eq!(context_actions(&map, 0xa2, false, true), vec![joaat("INPUT_VEH_DUCK")]);
+        assert_eq!(context_actions(&map, 0xa2, true, false), vec![joaat("INPUT_FRONTEND_RS")]);
+    }
+
+    #[test]
+    fn menu_reset_preserves_only_the_wheel_opener() {
+        let mut held = Vec::new();
+        apply_press(&mut held, 0x57, 0x3011, true, -1.0, |_, _, _| {});
+        apply_press(&mut held, 0x09, 0x3008, false, 1.0, |_, _, _| {});
+        let mut events = Vec::new();
+        release_keys_except(&mut held, Some(0x09), |s, k, v| events.push((s, k, v)));
+        assert_eq!(events, vec![(0x3011, 3, 0.0)]);
+        assert_eq!(held.len(), 1);
+        release_keys_except(&mut held, None, |s, k, v| events.push((s, k, v)));
+        assert!(held.is_empty());
+        assert_eq!(events.last(), Some(&(0x3008, 11, 0.0)));
+    }
+
 
     #[test]
     fn optical_camera_is_not_a_menu_when_walking_is_disabled() {
