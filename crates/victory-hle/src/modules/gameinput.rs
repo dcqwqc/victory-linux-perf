@@ -130,55 +130,6 @@ pub(crate) fn cursor_locked() -> bool {
     CURSOR_LOCKED.load(Ordering::Relaxed)
 }
 
-/// The stand-in mouse look owns cursor visibility in PC keyboard and mouse mode.
-#[cfg(windows)]
-pub(crate) fn mouse_look_available() -> bool {
-    pc_kbm() && !mouse::enabled()
-}
-
-#[cfg(windows)]
-static SCROLL_PULSE: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(any(windows, test))]
-fn scroll_pulse(delta: i16, timestamp: u64) -> u64 {
-    if delta == 0 {
-        return 0;
-    }
-    ((timestamp + 80_000) << 2) | if delta > 0 { 1 } else { 2 }
-}
-
-#[cfg(any(windows, test))]
-fn scroll_buttons(pulse: u64, timestamp: u64) -> u32 {
-    if pulse >> 2 <= timestamp {
-        return 0;
-    }
-    match pulse & 3 {
-        1 => UP,
-        2 => DOWN,
-        _ => 0,
-    }
-}
-
-#[cfg(windows)]
-pub(crate) fn pc_scroll(delta: i16) {
-    if delta != 0 && mouse_look_available() {
-        SCROLL_PULSE.store(scroll_pulse(delta, now()), Ordering::Release);
-    }
-}
-
-#[cfg(windows)]
-pub(crate) fn clear_pc_scroll() {
-    SCROLL_PULSE.store(0, Ordering::Release);
-}
-
-#[cfg(windows)]
-static CLIP_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-#[cfg(windows)]
-pub(crate) fn take_clip_pending() -> bool {
-    CLIP_PENDING.swap(false, Ordering::AcqRel)
-}
-
 /// Parses an opt-in boolean environment variable (`1`, `true`, `yes`, `on`,
 /// ignoring surrounding whitespace and ASCII case).
 fn parse_env_flag(value: &str) -> bool {
@@ -210,73 +161,15 @@ fn mouse_sens() -> f32 {
     *SENS
 }
 
-/// Capture in the focused game window by default. With
-/// `VICTORY_MOUSE_AUTOLOCK=0`, only F2 or the backtick key captures.
+/// A left click into the game window turns mouse look on, as PC games
+/// capture the mouse on the first click (`VICTORY_KBM_PC=1`; on by default,
+/// `VICTORY_MOUSE_AUTOLOCK=0`: only F2 or `` ` `` turns it on). That click
+/// itself does not fire (no RT): it only captures.
 #[cfg(windows)]
 fn mouse_autolock() -> bool {
     static ON: LazyLock<bool> =
         LazyLock::new(|| std::env::var("VICTORY_MOUSE_AUTOLOCK").map_or(true, |v| parse_env_flag(&v)));
     *ON
-}
-
-#[cfg(any(windows, test))]
-#[derive(Default, PartialEq, Eq)]
-enum CapturePreference {
-    #[default]
-    Automatic,
-    MenuReleased,
-    ManuallyReleased,
-}
-
-#[cfg(any(windows, test))]
-#[derive(Default)]
-struct MouseCapture {
-    preference: CapturePreference,
-    menu_was_down: bool,
-    toggle_was_down: bool,
-    lmb_was_down: bool,
-}
-
-#[cfg(any(windows, test))]
-impl MouseCapture {
-    fn update(
-        &mut self,
-        locked: bool,
-        menu_down: bool,
-        toggle_down: bool,
-        lmb_down: bool,
-        auto_capture: bool,
-    ) -> Option<bool> {
-        let menu_pressed = menu_down && !self.menu_was_down;
-        let toggle_pressed = toggle_down && !self.toggle_was_down;
-        let clicked = lmb_down && !self.lmb_was_down;
-        self.menu_was_down = menu_down;
-        self.toggle_was_down = toggle_down;
-        self.lmb_was_down = lmb_down;
-
-        if menu_down {
-            if menu_pressed {
-                self.preference = match self.preference {
-                    CapturePreference::MenuReleased => CapturePreference::Automatic,
-                    _ => CapturePreference::MenuReleased,
-                };
-            }
-            return locked.then_some(false);
-        }
-        if toggle_pressed {
-            self.preference = if locked {
-                CapturePreference::ManuallyReleased
-            } else {
-                CapturePreference::Automatic
-            };
-            return Some(!locked);
-        }
-        if !locked && auto_capture && (clicked || self.preference == CapturePreference::Automatic) {
-            self.preference = CapturePreference::Automatic;
-            return Some(true);
-        }
-        None
-    }
 }
 
 /// The dead zone of a pad's sticks, a share of their travel
@@ -945,35 +838,6 @@ impl Steer {
     }
 }
 
-#[cfg(windows)]
-#[derive(Default)]
-struct ScrollKeys {
-    pending: VecDeque<u8>,
-    held: Option<(u8, u64)>,
-}
-
-#[cfg(windows)]
-impl ScrollKeys {
-    fn step(&mut self, now: u64, delta: i32) -> Option<u8> {
-        let vk = if delta > 0 { 0x81 } else { 0x82 };
-        let count = (delta.unsigned_abs() as usize).min(32usize.saturating_sub(self.pending.len()));
-        self.pending.extend(std::iter::repeat_n(vk, count));
-        if let Some((vk, until)) = self.held {
-            if now < until { return Some(vk); }
-            self.held = None;
-            return None;
-        }
-        let vk = self.pending.pop_front()?;
-        self.held = Some((vk, now.saturating_add(55_000)));
-        Some(vk)
-    }
-
-    fn clear(&mut self) {
-        self.pending.clear();
-        self.held = None;
-    }
-}
-
 struct State {
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
@@ -991,9 +855,7 @@ struct State {
     wheel_stick: mouse::WheelStick,
     /// Latched scroll wheel key (0x81 up / 0x82 down) and expiry timestamp (us).
     #[cfg(windows)]
-    wheel_hold: ScrollKeys,
-    #[cfg(windows)]
-    scroll_radial: bool,
+    wheel_hold: (u8, u64),
     /// Latched map zoom direction (1=RT in / 2=LT out) and expiry timestamp (us).
     #[cfg(windows)]
     zoom_hold: (u8, u64),
@@ -1059,9 +921,7 @@ impl Hub {
                 #[cfg(windows)]
                 wheel_stick: mouse::WheelStick::default(),
                 #[cfg(windows)]
-                wheel_hold: ScrollKeys::default(),
-                #[cfg(windows)]
-                scroll_radial: false,
+                wheel_hold: (0, 0),
                 #[cfg(windows)]
                 zoom_hold: (0, 0),
             }),
@@ -1197,30 +1057,31 @@ impl State {
 
             // Mouse wheel -> native WheelUp/WheelDown (0x81/0x82) outside map,
             // or RT/LT map zoom inside map, latched briefly so 20-30 FPS polls never miss notches.
-            let radial = in_wheel && !in_map && nm.focused;
-            let radial_slots = victory_loader::keyboard_events::RADIAL_SLOTS.load(Ordering::Relaxed);
-            if self.scroll_radial != radial {
-                self.wheel_hold.clear();
-                self.scroll_radial = radial;
-            }
-            let mut radial_scroll = None;
-            if !in_map && nm.focused {
-                if let Some(vk) = self.wheel_hold.step(now, nm.wheel) {
-                    if radial {
-                        if (vk == 0x81 && radial_slots & 1 != 0) || (vk == 0x82 && radial_slots & 2 != 0) { radial_scroll = Some(vk); }
-                    } else {
-                        let scan = if vk == 0x81 { 0x69 } else { 0x6a };
-                        if !keys.iter().any(|k| k.virtual_key == vk) {
-                            keys.push(KeyState { scan_code: scan, virtual_key: vk, ..Default::default() });
-                        }
+            if !in_map {
+                if nm.wheel > 0 {
+                    self.wheel_hold = (0x81, now + WHEEL_HOLD_US);
+                } else if nm.wheel < 0 {
+                    self.wheel_hold = (0x82, now + WHEEL_HOLD_US);
+                }
+                if self.wheel_hold.0 != 0 && now <= self.wheel_hold.1 {
+                    let vk = self.wheel_hold.0;
+                    let scan = if vk == 0x81 { 0x69 } else { 0x6a };
+                    if !keys.iter().any(|k| k.virtual_key == vk) {
+                        keys.push(KeyState {
+                            scan_code: scan,
+                            virtual_key: vk,
+                            ..Default::default()
+                        });
                     }
+                } else {
+                    self.wheel_hold = (0, 0);
                 }
             } else {
-                self.wheel_hold.clear();
+                self.wheel_hold = (0, 0);
             }
 
             let mut zoom = (0.0f32, 0.0f32);
-            if in_menu && in_map && nm.focused {
+            if in_menu && in_map {
                 if nm.wheel > 0 {
                     self.zoom_hold = (1, now + WHEEL_HOLD_US);
                 } else if nm.wheel < 0 {
@@ -1238,24 +1099,21 @@ impl State {
             }
 
             let mut pad = PadState::default();
-            if radial {
+            if in_menu && in_map {
+                self.wheel_stick.clear();
+                self.menu_stepper.clear();
+                pad.left_x = nm.stick[0];
+                pad.left_y = nm.stick[1];
+                pad.left_trigger = zoom.0;
+                pad.right_trigger = zoom.1;
+            } else if in_wheel {
                 self.menu_stepper.clear();
                 let (wx, wy) = self.wheel_stick.step(nm.raw, mouse::sensitivity());
                 pad.right_x = wx;
                 pad.right_y = wy;
-                pad.right_trigger = f32::from(u8::from(radial_scroll == Some(0x81)));
-                pad.left_trigger = f32::from(u8::from(radial_scroll == Some(0x82)));
             } else if in_menu {
                 self.wheel_stick.clear();
-                if in_map {
-                    self.menu_stepper.clear();
-                    pad.left_x = nm.stick[0];
-                    pad.left_y = nm.stick[1];
-                    pad.left_trigger = zoom.0;
-                    pad.right_trigger = zoom.1;
-                } else {
-                    pad.buttons |= self.menu_stepper.step(now, nm.raw);
-                }
+                pad.buttons |= self.menu_stepper.step(now, nm.raw);
             } else {
                 self.menu_stepper.clear();
                 self.wheel_stick.clear();
@@ -1928,12 +1786,6 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
-/// XInput reports a controller connection, but not its original brand.
-#[cfg(windows)]
-pub(super) fn prompt_pad_connected() -> bool {
-    host::prompt_pad_connected()
-}
-
 /// Host input: XInput pads, the keyboard while our process has focus.
 #[cfg(windows)]
 mod host {
@@ -1958,14 +1810,6 @@ mod host {
     };
 
     use super::*;
-
-    pub(super) fn prompt_pad_connected() -> bool {
-        (0..PADS).any(|slot| {
-            let mut state = XINPUT_STATE::default();
-            // SAFETY: a valid writable XInput state; slot is in range.
-            unsafe { XInputGetState(slot as u32, &mut state) == 0 }
-        })
-    }
 
     /// Asking XInput about an empty slot is slow; look again this often.
     const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
@@ -2009,11 +1853,13 @@ mod host {
         empty_until: [Option<Instant>; PADS],
         mouse_locked: bool,
         just_locked: bool,
-        capture: MouseCapture,
+        toggle_was_down: bool,
         anchor: (i32, i32),
         mouse_last_poll: Option<Instant>,
         mouse_look: MouseLook,
         mouse_buttons: MouseButtons,
+        /// The left button was down at the last poll (edge for autolock).
+        lmb_was_down: bool,
         /// The click that captured the mouse: not a trigger until released.
         capture_click: bool,
         /// The pretend mouse of `VICTORY_MOUSE_MOVE` (scripted measurements).
@@ -2097,26 +1943,32 @@ mod host {
             }
             self.mouse_locked = locked;
             CURSOR_LOCKED.store(locked, Ordering::Release);
-            CLIP_PENDING.store(true, Ordering::Release);
-            // Constrain the cursor before the first warp. The window thread reapplies
-            // the clip after hiding the cursor to get a Wayland pointer lock.
+            // Keep the cursor inside the client area while locked. Under
+            // Wine on Wayland (XWayland) a cursor warp is only honoured
+            // reliably while the pointer is confined; without it the cursor
+            // runs into the screen edge and the camera stops turning.
             let clip = if locked { hwnd.and_then(client_rect_screen) } else { None };
-            if let Some((left, top, right, bottom)) = clip {
-                let rect = RECT { left, top, right, bottom };
-                // SAFETY: the foreground window rectangle is valid.
-                unsafe { ClipCursor(&rect) };
-            }
-            if let Some(hwnd) = hwnd {
-                // Wine applies the constraint using the cursor visibility on the window thread.
-                let lparam = (HTCLIENT as isize) | ((WM_MOUSEMOVE as isize) << 16);
-                // SAFETY: asynchronous post to our own process's foreground window.
-                if unsafe { PostMessageW(hwnd, WM_SETCURSOR, hwnd as usize, lparam) } != 0 {
-                    return;
+            // SAFETY: a valid RECT or null (null frees the cursor).
+            unsafe {
+                match clip {
+                    Some((left, top, right, bottom)) => {
+                        let rect = RECT { left, top, right, bottom };
+                        ClipCursor(&rect);
+                    }
+                    None => {
+                        ClipCursor(std::ptr::null());
+                    }
                 }
             }
-            if !locked {
-                // SAFETY: null releases our previous clip if the window lost focus.
-                unsafe { ClipCursor(std::ptr::null()) };
+            if let Some(hwnd) = hwnd {
+                // Prompt the window's UI thread to run WM_SETCURSOR right away
+                // so the cursor hides/reappears the instant `~`/`F2`/`Esc`/`P`
+                // is pressed, even before moving the mouse.
+                let lparam = (HTCLIENT as isize) | ((WM_MOUSEMOVE as isize) << 16);
+                // SAFETY: asynchronous post to our own process's foreground window.
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_SETCURSOR, hwnd as usize, lparam);
+                }
             }
         }
 
@@ -2128,7 +1980,9 @@ mod host {
             self.just_locked = false;
             self.mouse_look.reset();
             self.mouse_last_poll = None;
+            self.toggle_was_down = false;
             self.mouse_buttons.reset();
+            self.lmb_was_down = false;
             self.capture_click = false;
         }
     }
@@ -2237,12 +2091,10 @@ mod host {
 
         fn mouse_pad(&mut self, active: bool) -> PadState {
             if super::mouse::enabled() || !pc_kbm() || !active {
-                super::clear_pc_scroll();
                 self.disarm_mouse(foreground_window(), "stand-in inactive");
                 return PadState::default();
             }
             let Some(hwnd) = foreground_window() else {
-                super::clear_pc_scroll();
                 self.disarm_mouse(None, "focus lost");
                 return PadState::default();
             };
@@ -2251,6 +2103,27 @@ mod host {
                 // SAFETY: plain async key state query.
                 unsafe { GetAsyncKeyState(vk) < 0 }
             };
+
+            // Toggle mouse-look lock with F2 (0x71, layout-independent) or
+            // VK_OEM_3 (0xC0, `` ` `` / `~` on US layouts).
+            let toggle_down = key_down(0x71) || key_down(0xC0);
+            if toggle_down && !self.toggle_was_down {
+                let next = !self.mouse_locked;
+                self.set_mouse_locked(next, Some(hwnd));
+                self.just_locked = next;
+                self.mouse_look.reset();
+                tracing::info!(locked = next, "mouse look toggled");
+            }
+            self.toggle_was_down = toggle_down;
+
+            // Esc (0x1B) or P opens the pause menu and frees the mouse so the
+            // user is never trapped in mouse-look mode.
+            if self.mouse_locked && (key_down(0x1B) || key_down(i32::from(b'P'))) {
+                self.set_mouse_locked(false, Some(hwnd));
+                self.just_locked = false;
+                self.mouse_look.reset();
+                tracing::info!("mouse look unlocked (menu key)");
+            }
 
             let Some((c_left, c_top, c_right, c_bottom)) = client_rect_screen(hwnd) else {
                 self.disarm_mouse(Some(hwnd), "client unavailable");
@@ -2263,28 +2136,18 @@ mod host {
                 return PadState::default();
             }
 
-            let menu_down = key_down(0x1B) || key_down(i32::from(b'P'));
-            let toggle_down = key_down(0x71) || key_down(0xC0);
+            // Autolock: a fresh left click inside the client area captures.
             let lmb_down = key_down(0x01);
-            let in_client =
+            let in_client_now =
                 (c_left..c_right).contains(&pos.x) && (c_top..c_bottom).contains(&pos.y);
-            if let Some(locked) = self.capture.update(
-                self.mouse_locked,
-                menu_down,
-                toggle_down,
-                lmb_down,
-                mouse_autolock() && in_client,
-            ) {
-                self.set_mouse_locked(locked, Some(hwnd));
-                self.just_locked = locked;
-                self.capture_click = lmb_down;
+            if mouse_autolock() && !self.mouse_locked && lmb_down && !self.lmb_was_down && in_client_now {
+                self.set_mouse_locked(true, Some(hwnd));
+                self.just_locked = true;
+                self.capture_click = true;
                 self.mouse_look.reset();
-                if locked {
-                    tracing::info!("mouse look on (Esc frees the pointer)");
-                } else {
-                    tracing::info!(menu_down, "mouse look unlocked");
-                }
+                tracing::info!("mouse look on (left click into the window; F2 / Esc toggle)");
             }
+            self.lmb_was_down = lmb_down;
             if self.capture_click && !lmb_down {
                 self.capture_click = false;
             }
@@ -2343,8 +2206,10 @@ mod host {
                 (0.0, 0.0)
             };
 
+            let in_client =
+                (c_left..c_right).contains(&pos.x) && (c_top..c_bottom).contains(&pos.y);
             let [mut lmb, rmb, mmb] = self.mouse_buttons.update(
-                [lmb_down, key_down(0x02), key_down(0x04)],
+                [key_down(0x01), key_down(0x02), key_down(0x04)],
                 self.mouse_locked || in_client,
             );
             if self.capture_click {
@@ -2363,14 +2228,6 @@ mod host {
             }
             if mmb {
                 pad.buttons |= RIGHT_STICK; // MMB: Look behind / Special (R3)
-            }
-            if self.mouse_locked || in_client {
-                pad.buttons |= super::scroll_buttons(
-                    super::SCROLL_PULSE.load(Ordering::Acquire),
-                    super::now(),
-                );
-            } else {
-                super::clear_pc_scroll();
             }
             pad
         }
@@ -2511,29 +2368,6 @@ mod tests {
     use crate::HostPolicy;
     use victory_loader::Provenance;
     use victory_pe::ImportSymbol;
-
-    #[test]
-    fn mouse_capture_automatically_resumes_after_the_pause_key() {
-        let mut capture = MouseCapture::default();
-        assert_eq!(capture.update(false, false, false, false, false), None);
-        assert_eq!(capture.update(false, false, false, false, true), Some(true));
-        assert_eq!(capture.update(true, true, false, true, true), Some(false));
-        assert_eq!(capture.update(false, true, false, true, true), None);
-        assert_eq!(capture.update(false, false, false, true, true), None);
-        assert_eq!(capture.update(false, true, false, false, true), None);
-        assert_eq!(capture.update(false, false, false, false, true), Some(true));
-    }
-
-    #[test]
-    fn mouse_capture_respects_manual_release_and_autolock_opt_out() {
-        let mut capture = MouseCapture::default();
-        assert_eq!(capture.update(false, false, false, true, false), None);
-        assert_eq!(capture.update(false, false, true, false, false), Some(true));
-        assert_eq!(capture.update(true, false, false, false, true), None);
-        assert_eq!(capture.update(true, false, true, false, true), Some(false));
-        assert_eq!(capture.update(false, false, false, false, true), None);
-        assert_eq!(capture.update(false, false, false, true, true), Some(true));
-    }
 
     #[test]
     fn a_pads_dead_zone_silences_rest_offset_and_keeps_full_travel() {
@@ -2946,33 +2780,6 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn native_scroll_notches_each_get_a_press_and_release() {
-        let mut keys = ScrollKeys::default();
-        assert_eq!(keys.step(0, 2), Some(0x81));
-        assert_eq!(keys.step(10_000, -1), Some(0x81));
-        assert_eq!(keys.step(55_000, 0), None);
-        assert_eq!(keys.step(63_000, 0), Some(0x81));
-        assert_eq!(keys.step(118_000, 0), None);
-        assert_eq!(keys.step(126_000, 0), Some(0x82));
-        keys.clear();
-        assert_eq!(keys.step(127_000, 0), None);
-    }
-
-    #[test]
-    fn pc_scroll_pulses_dpad_and_expires() {
-        assert_eq!(scroll_buttons(0, 0), 0);
-        let up = scroll_pulse(120, 10_000);
-        assert_eq!(scroll_buttons(up, 10_000), UP);
-        assert_eq!(scroll_buttons(up, 89_999), UP);
-        assert_eq!(scroll_buttons(up, 90_000), 0);
-        let down = scroll_pulse(-120, 20_000);
-        assert_eq!(scroll_buttons(down, 20_000), DOWN);
-        assert_eq!(scroll_buttons(down, 100_000), 0);
-        assert_eq!(scroll_pulse(0, 10_000), 0);
     }
 
     #[test]

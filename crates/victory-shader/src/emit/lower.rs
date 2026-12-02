@@ -30,6 +30,20 @@ mod halves;
 
 type Why = &'static str;
 
+/// Enable guarded DPP pixel quad reads with `1`, or those reads plus pixel
+/// `ds_swizzle` quad reads with `2`. Off by default.
+pub fn quad_guard_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_QUAD_GUARD").is_some_and(|v| v == "1" || v == "2")
+    })
+}
+
+fn quad_guard_swizzle_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_QUAD_GUARD").is_some_and(|v| v == "2"))
+}
+
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
 enum Eval {
@@ -354,6 +368,9 @@ struct Lower<'a> {
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
     exported: Vec<bool>,
+    /// Edges (from, to) into a kill block turned into a discard (`super::kill_continue`): no
+    /// longer edges in the DXIL, so joins take nothing from them.
+    killed: std::collections::HashSet<(usize, usize)>,
     /// Reverse-postorder index per IR block.
     rpo: Vec<usize>,
     /// DXIL block each IR block ends in (guarded stores split blocks).
@@ -2237,6 +2254,7 @@ impl<'a> Lower<'a> {
             strides: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
+            killed: Default::default(),
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
             writes_uavs,
@@ -3031,6 +3049,32 @@ impl<'a> Lower<'a> {
             user_data,
             samplers: self.samplers,
         })
+    }
+
+    /// Whether the branch from `b` to `to` kills the lanes taking it (`super::kill_continue`): a
+    /// pixel program's block that only ends the program, with no export on the way.
+    /// The console's kill block sets EXEC back and signals the end with a null export
+    /// (`s_and_b64 exec`, `s_mov_b64 exec`, `exp null ... done`, `s_endpgm`): scalar ALU and
+    /// program-control instructions and null exports are allowed, nothing that stores, sends a
+    /// message or exports data.
+    fn kill_end(&self, b: usize, to: usize) -> bool {
+        let block = &self.x.p.blocks[to];
+        let quiet = |i: usize, inst: &crate::ir::Inst| match self.exports.get(&(to, i)) {
+            Some(e) => e.target == Target::Null,
+            None => {
+                let n = inst.name();
+                matches!(inst.fields, Fields::Sop { .. } | Fields::Sopp { .. })
+                    && !n.contains("sendmsg")
+                    && !n.contains("store")
+                    && !n.contains("atomic")
+            }
+        };
+        // (Its joins, of EXEC and the live mask the kill block sets back, lose the edges
+        // turned into discards: `killed`, skipped in `fill_phis`.)
+        self.s.pixel
+            && matches!(self.x.st.exits[to], LaneExit::End)
+            && block.insts.iter().enumerate().all(|(i, inst)| quiet(i, inst))
+            && !self.exported_out(b)
     }
 
     fn exported_out(&self, b: usize) -> bool {
@@ -5672,6 +5716,25 @@ impl<'a> Lower<'a> {
         quad && self.s.pixel
     }
 
+    /// Read a pixel quad lane, returning zero if that lane did not run this block.
+    /// The second read of `x` XORed with a fixed marker tests whether the
+    /// neighbour held a value from this branch.
+    fn quad_read_guarded(&mut self, x: V, lanes: [u8; 4]) -> V {
+        let r = self.quad_read(x, lanes);
+        if !self.s.pixel || !quad_guard_on() || lanes == [0, 1, 2, 3] {
+            return r;
+        }
+        let c = self.cur;
+        let magic = self.s.m.i32(0x5AC3_1F27);
+        let marked = self.s.m.bin(c, Bin::Xor, x, magic);
+        let other = self.quad_read(marked, lanes);
+        let c = self.cur;
+        let expect = self.s.m.bin(c, Bin::Xor, r, magic);
+        let ran = self.s.m.cmp(c, pred::EQ, other, expect);
+        let zero = self.s.m.i32(0);
+        self.s.m.select(c, ran, r, zero)
+    }
+
     /// `x` of the lane of this lane's quad that `lanes` names for each of
     /// the quad's four, by the host's quad operations. Only used in pixel
     /// shaders (no `partial_active`).
@@ -5886,7 +5949,11 @@ impl<'a> Lower<'a> {
                 } else {
                     [0, 1, 2, 3].map(|i| ((i & offset | offset >> 5 & 3) ^ offset >> 10 & 3) as u8 & 3)
                 };
-                self.quad_read(x, lanes)
+                if quad_guard_swizzle_on() {
+                    self.quad_read_guarded(x, lanes)
+                } else {
+                    self.quad_read(x, lanes)
+                }
             } else {
                 let x = match self.active_guard(guard) {
                     Some(g) => {
@@ -6350,6 +6417,20 @@ impl<'a> Lower<'a> {
         if ordered && r.is_ok() {
             self.memory_fence();
         }
+        if r.is_ok()
+            && self.s.pixel
+            && inst.machine.offset as u32 == super::glass_dither::AT
+            && super::glass_dither::current()
+        {
+            self.pin_const(inst, b, i, 0);
+        }
+        if r.is_ok()
+            && self.s.pixel
+            && inst.machine.offset as u32 == super::glass_dirt::AT
+            && let Some(bits) = super::glass_dirt::current()
+        {
+            self.pin_const(inst, b, i, bits);
+        }
         match r {
             Ok(()) => Ok(()),
             Err(why) if effect => Err(unsupported(offset, why)),
@@ -6362,6 +6443,39 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Every vector register `inst` writes becomes `bits` where the lane ran it.
+    /// The value is computed from the result (`x & 0 | bits`), not a constant:
+    /// with a constant here the host refused the glass pipeline (2026-12-02).
+    fn pin_const(&mut self, inst: &Inst, b: usize, i: usize, bits: u32) {
+        let guard = match self.x.st.guards[b][i] {
+            None => None,
+            Some(g) => self.boolean(g, self.cur).ok(),
+        };
+        let wrote: Vec<Value> = inst
+            .writes
+            .iter()
+            .filter_map(|&(r, v)| matches!(r, Reg::V(_)).then_some(v))
+            .collect();
+        for value in wrote {
+            let Ok(x) = self.i32_of(value) else {
+                continue;
+            };
+            let c = self.cur;
+            let zero = self.s.m.i32(0);
+            let k = self.s.m.bin(c, Bin::And, x, zero);
+            let k = if bits == 0 {
+                k
+            } else {
+                let b2 = self.s.m.i32(bits);
+                self.s.m.bin(c, Bin::Or, k, b2)
+            };
+            let y = match guard {
+                Some(g) => self.s.m.select(c, g, k, x),
+                None => k,
+            };
+            self.vals.insert(value, Val::I32(y));
+        }
+    }
     /// Writes to buffers made before are seen, by every group, before those made after.
     fn memory_fence(&mut self) {
         let (mode, void) = (self.s.m.i32(2), self.s.t.void);
@@ -9240,7 +9354,7 @@ impl<'a> Lower<'a> {
         } else if let Dpp::Row { ctrl, .. } = dpp
             && self.helpers_read(quad)
         {
-            self.quad_read(x, [0, 1, 2, 3].map(|i| (ctrl >> (2 * i) & 3) as u8))
+            self.quad_read_guarded(x, [0, 1, 2, 3].map(|i| (ctrl >> (2 * i) & 3) as u8))
         } else {
             self.read_lane(x, safe_src)
         };
@@ -14107,6 +14221,41 @@ impl<'a> Lower<'a> {
                 // A back edge is taken only below the iteration limit.
                 let back =
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
+                // `super::kill_continue`: one side kills the lanes taking it; they are
+                // discarded and every lane goes on to the other side.
+                if super::kill_continue() {
+                    let live_ok = |l: &Self, live: usize| !l.counters.contains_key(&live);
+                    let kills = (self.kill_end(b, taken) && live_ok(self, not_taken))
+                        || (self.kill_end(b, not_taken) && live_ok(self, taken));
+                    // A kill is per lane. In a block that branches quad-wide or wave-wide
+                    // (`helped`, `wide`), `cond` is the quad's or the wave's; the lane's own
+                    // condition is the one `quad_wide` and `wave_wide` start from, with
+                    // `taken` and `not_taken` in their first order.
+                    let cond = if kills
+                        && (self.x.st.wide.contains(&b) || self.x.st.helped.contains(&b))
+                    {
+                        self.boolean(when, self.cur).map_err(|w| unsupported(offset, w))?
+                    } else {
+                        cond
+                    };
+                    let side = if self.kill_end(b, taken) && live_ok(self, not_taken) {
+                        Some((cond, not_taken))
+                    } else if self.kill_end(b, not_taken) && live_ok(self, taken) {
+                        let t = self.s.m.bool(true);
+                        Some((self.s.m.bin(self.cur, Bin::Xor, cond, t), taken))
+                    } else {
+                        None
+                    };
+                    if let Some((kill, live)) = side {
+                        self.killed.insert((b, if live == taken { not_taken } else { taken }));
+                        self.s
+                            .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
+                        self.enter_loop(b, live, self.cur);
+                        let term = Term::Br(self.block[live].expect("reachable"));
+                        self.s.m.terminate(self.cur, term);
+                        return Ok(());
+                    }
+                }
                 // (No `xor` of a compare: a loop exit testing one hung the
                 // AMD driver.)
                 let cond = if back(self, taken) {
@@ -14267,6 +14416,9 @@ impl<'a> Lower<'a> {
             let mut incoming = Vec::new();
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 let Some(qb) = self.tail[q] else { continue };
+                if self.killed.contains(&(q, b)) {
+                    continue;
+                }
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let x = self.boolean(args[n], qb).map_err(|w| unsupported(offset, w))?;
                 incoming.push((x, qb));
@@ -14316,6 +14468,9 @@ impl<'a> Lower<'a> {
             let mut incoming = Vec::new();
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 let Some(qb) = self.tail[q] else { continue };
+                if self.killed.contains(&(q, b)) {
+                    continue;
+                }
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let arg = phi.args[n];
                 if self.read_phis.contains(&phi.value) && !self.vals.contains_key(&arg) {

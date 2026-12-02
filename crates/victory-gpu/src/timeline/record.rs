@@ -417,10 +417,11 @@ fn sample() {
                 if known { context.0.Rip as usize } else { 0 }
             };
             let t = ticks();
-            // What lies near the instruction may be a return address; where
-            // the instruction is the system's, all of it may tell something.
+            // What lies near the instruction may be a return address, and so
+            // may what lies near this code (ours, below a system call).
             let mut frames = [0usize; DEPTH];
-            let near = words.iter().copied().filter(|w| *w != 0 && (at >> 40 == 0x7f || w.abs_diff(at) < 0x1000_0000));
+            let ours = sample as fn() as usize;
+            let near = words.iter().copied().filter(|w| *w != 0 && (w.abs_diff(at) < 0x1000_0000 || w.abs_diff(ours) < 0x1000_0000));
             for (frame, word) in frames.iter_mut().zip(near) {
                 *frame = word;
             }

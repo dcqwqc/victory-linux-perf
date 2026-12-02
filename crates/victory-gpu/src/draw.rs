@@ -3493,6 +3493,16 @@ impl State {
                 };
                 if same {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
+                    // Looked at again next frame only where the write watch
+                    // answered (0: it did not; no watch covers title memory
+                    // on the card): there the next look asks the watch and
+                    // reads nothing. Without one every look reads the 48
+                    // KiB again, and a texture that changed once was read
+                    // every frame for the rest of the run, from the card's
+                    // memory at 20-45 MB/s (3,000 reads and 4 s of waiting
+                    // per 30 s in a still scene). Such a texture goes on to
+                    // the later looks instead.
+                    let watch = watch.filter(|&since| since != 0);
                     match (watch, RECHECK_FRAMES.get(usize::from(looks) + 1)) {
                         (None, _) if blank => {
                             let wait = BLANK_RECHECK_FRAMES << looks.min(3);
@@ -4022,7 +4032,7 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&mut self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, Role, Views};
+        use crate::ambient::{AIR, ALPHA, DEPTH, LIGHT, RADIANCE, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else { return false };
         if role == Role::ScreenHits { return false; }
         if role == Role::Miss {
@@ -4062,6 +4072,7 @@ impl State {
             Role::Resolve => LIGHT,
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
+            Role::Alpha => ALPHA,
             Role::Reflected => crate::ambient::REFLECTIONS,
             Role::ReflectedAlpha => crate::ambient::REFLECTIONS_ALPHA,
             _ => unreachable!(),
@@ -4074,7 +4085,7 @@ impl State {
         };
         let format = if matches!(role, Role::Resolve | Role::Reflected) { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-        if of.Format.0 != format || (seen.Width, seen.Height) != (of.Width, of.Height) || volume != (role == Role::Air) {
+        if of.Format.0 != format || (seen.Width, seen.Height) != (of.Width, of.Height) || volume != matches!(role, Role::Air | Role::Alpha) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             return false;
         }

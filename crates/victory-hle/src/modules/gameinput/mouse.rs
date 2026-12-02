@@ -248,41 +248,12 @@ impl WheelStick {
 pub(super) struct NativeMouse {
     /// Held mouse buttons bitmask: bit 0=LMB, 1=RMB, 2=MMB, 3=X1, 4=X2.
     pub(super) buttons: u8,
-    pub(super) focused: bool,
     /// Scroll wheel notches since previous poll (+up, -down).
     pub(super) wheel: i32,
     /// Raw integer motion since previous poll (down positive), for menus/wheels.
     pub(super) raw: (i32, i32),
     /// Last frame-sampled right stick value.
     pub(super) stick: [f32; 2],
-}
-
-#[derive(Default)]
-struct WheelCapture {
-    pending: i32,
-    unmatched: std::collections::VecDeque<(Instant, bool, i32)>,
-}
-
-impl WheelCapture {
-    fn push(&mut self, now: Instant, raw: bool, delta: i16) {
-        let delta = i32::from(delta);
-        let count = if delta.abs() >= 120 { delta.abs() / 120 } else { i32::from(delta != 0) };
-        let direction = delta.signum();
-        self.unmatched.retain(|(at, _, _)| now.saturating_duration_since(*at) <= Duration::from_millis(35));
-        for _ in 0..count.min(32) {
-            if let Some(index) = self.unmatched.iter().position(|(_, other, sign)| *other != raw && *sign == direction) {
-                self.unmatched.remove(index);
-            } else {
-                self.pending = self.pending.saturating_add(direction);
-                if self.unmatched.len() >= 64 { self.unmatched.pop_front(); }
-                self.unmatched.push_back((now, raw, direction));
-            }
-        }
-    }
-
-    fn drain(&mut self) -> i32 {
-        std::mem::take(&mut self.pending)
-    }
 }
 
 #[derive(Default)]
@@ -293,7 +264,8 @@ struct Capture {
     pending_warp: Option<(i32, i32, Instant)>,
     motion: Motion,
     raw_delta: (i32, i32),
-    wheel: WheelCapture,
+    wheel: i32,
+    last_raw_wheel: Option<Instant>,
     absolute: Option<(usize, i32, i32)>,
     blocked: u8,
     last_flags: usize,
@@ -468,6 +440,14 @@ fn toggle_capture(hwnd: HWND) {
     tracing::info!(captured, "mouse look capture toggled");
 }
 
+fn wheel_notches(delta: i16) -> i32 {
+    if delta.abs() >= 120 {
+        i32::from(delta / 120)
+    } else {
+        i32::from(delta.signum())
+    }
+}
+
 fn raw_motion(hwnd: HWND, handle: LPARAM) -> bool {
     let mut state = lock(&CAPTURE);
     if state.window != hwnd as usize {
@@ -497,11 +477,6 @@ fn raw_motion(hwnd: HWND, handle: LPARAM) -> bool {
     let mouse = unsafe { packet.data.mouse };
     let (x, y) = (mouse.lLastX, mouse.lLastY);
     let now = Instant::now();
-    let btn_flags = unsafe { mouse.Anonymous.Anonymous.usButtonFlags };
-    if btn_flags & 0x0400 != 0 {
-        let delta = unsafe { mouse.Anonymous.Anonymous.usButtonData } as i16;
-        state.wheel.push(now, true, delta);
-    }
     // Ignore synthetic WM_INPUT packets Wine/XWayland may emit right after
     // SetCursorPos warps the hidden cursor back to the client center.
     if mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0
@@ -542,6 +517,15 @@ fn raw_motion(hwnd: HWND, handle: LPARAM) -> bool {
     state.motion.add(dx, dy, now, true);
     state.raw_delta.0 = state.raw_delta.0.saturating_add(dx.round() as i32);
     state.raw_delta.1 = state.raw_delta.1.saturating_add(dy.round() as i32);
+    // Capture scroll wheel notches (RI_MOUSE_WHEEL = 0x0400) for native KB/M mode.
+    const RI_MOUSE_WHEEL: u16 = 0x0400;
+    // SAFETY: reading union members of RAWMOUSE from valid WM_INPUT packet.
+    let btn_flags = unsafe { mouse.Anonymous.Anonymous.usButtonFlags };
+    if btn_flags & RI_MOUSE_WHEEL != 0 {
+        let delta = unsafe { mouse.Anonymous.Anonymous.usButtonData } as i16;
+        state.wheel = state.wheel.saturating_add(wheel_notches(delta));
+        state.last_raw_wheel = Some(now);
+    }
     // Keep the hidden cursor away from client borders under XWayland/Hyprland so
     // relative motion never stalls against a screen edge.
     if let Some(clip) = state.clip {
@@ -578,10 +562,16 @@ pub(in crate::modules) fn window_message(
         }
         wm::WM_MOUSEWHEEL if native_input() => {
             let mut state = lock(&CAPTURE);
-            if state.window == hwnd as usize && unsafe { wm::GetForegroundWindow() } == hwnd {
-                let delta = ((wp >> 16) as u16) as i16;
-                state.wheel.push(Instant::now(), false, delta);
-                return Some(0);
+            let fg = unsafe { wm::GetForegroundWindow() } as usize;
+            if state.window != 0 && (state.window == hwnd as usize || state.window == fg) {
+                let now = Instant::now();
+                let raw_recent = state
+                    .last_raw_wheel
+                    .is_some_and(|t| now.duration_since(t) < Duration::from_millis(50));
+                if !raw_recent {
+                    let delta = (wp >> 16) as i16;
+                    state.wheel = state.wheel.saturating_add(wheel_notches(delta));
+                }
             }
         }
         wm::WM_SETFOCUS => acquire(hwnd),
@@ -615,10 +605,6 @@ pub(in crate::modules) fn window_message(
                     state.center = Some(recenter(center));
                 }
             }
-        }
-        wm::WM_KEYDOWN if wp == 0x09 && native_input() => {
-            WANTED.store(true, Relaxed);
-            acquire(hwnd);
         }
         wm::WM_KEYDOWN if wp == 0x1B && lp & (1 << 30) == 0 && !native_input() => {
             if WANTED.swap(false, Relaxed) {
@@ -799,12 +785,11 @@ pub(super) fn read_native() -> NativeMouse {
     let held = mouse_buttons();
     state.blocked &= held;
     let buttons = held & !state.blocked;
-    let wheel = state.wheel.drain();
+    let wheel = std::mem::take(&mut state.wheel);
     let raw = std::mem::take(&mut state.raw_delta);
     let stick = state.motion.last_stick;
     NativeMouse {
         buttons,
-        focused: true,
         wheel,
         raw,
         stick,
@@ -829,18 +814,16 @@ pub(super) fn sample_for_frame(base: PadState) -> PadState {
         let in_map = victory_loader::keyboard_events::IN_MAP.load(Relaxed);
         let in_wheel = victory_loader::keyboard_events::IN_WHEEL.load(Relaxed);
         let mut pad = base;
-        if in_wheel && !in_map {
+        if in_menu && in_map {
+            if right_x.abs() > pad.left_x.abs() {
+                pad.left_x = right_x;
+            }
+            if right_y.abs() > pad.left_y.abs() {
+                pad.left_y = right_y;
+            }
             return pad;
         }
-        if in_menu {
-            if in_map {
-                if right_x.abs() > pad.left_x.abs() {
-                    pad.left_x = right_x;
-                }
-                if right_y.abs() > pad.left_y.abs() {
-                    pad.left_y = right_y;
-                }
-            }
+        if in_wheel || in_menu {
             return pad;
         }
         // Never clobber an active physical gamepad's right stick with zero mouse delta.
@@ -867,23 +850,6 @@ pub(super) fn sample_for_frame(base: PadState) -> PadState {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn scroll_messages_and_raw_packets_count_once_even_across_polls() {
-        let t = Instant::now();
-        let mut wheel = WheelCapture::default();
-        wheel.push(t, true, 240);
-        assert_eq!(wheel.drain(), 2);
-        wheel.push(t + Duration::from_millis(2), false, 120);
-        wheel.push(t + Duration::from_millis(3), false, 120);
-        assert_eq!(wheel.drain(), 0);
-        wheel.push(t + Duration::from_millis(5), false, -120);
-        wheel.push(t + Duration::from_millis(6), true, -120);
-        assert_eq!(wheel.drain(), -1);
-        wheel.push(t + Duration::from_millis(100), true, 120);
-        wheel.push(t + Duration::from_millis(101), true, 120);
-        assert_eq!(wheel.drain(), 2);
-    }
 
     #[test]
     fn frame_sync_motion_integrates_and_coalesces_same_frame_reads() {

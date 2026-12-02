@@ -1329,7 +1329,9 @@ fn take_batch_buffer(size: u64) -> Option<ID3D12Resource> {
     if let Some(BatchBuf(buf)) = SPARE_BATCH.lock().unwrap_or_else(|e| e.into_inner()).pop() {
         return Some(buf);
     }
-    let made = host()?.uav_buffer(size)?;
+    // 64 KiB: placed together (`crate::card_pool`), not 256 KiB of the card each.
+    let host = host()?;
+    let made = crate::card_pool::buffer(&host.device, size).or_else(|| host.uav_buffer(size))?;
     name(&made, || format!("indirect batches {size:#x}"));
     Some(made)
 }
@@ -2508,6 +2510,11 @@ struct Deferred {
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
+    /// The host copies this list's copies and resolves write, each with the
+    /// subresources as [`crate::texture::GpuWritten::record`] gave them:
+    /// told to the host copy once more when the list is submitted
+    /// (`HostList::note_gpu_written`).
+    copied_into: Vec<(std::sync::Arc<crate::resource::HostTexture>, u64)>,
     /// The indirect scratch buffer (`HostList::indirect_args`, by its
     /// interface pointer) that a clamp in this recording left readable as
     /// indirect arguments; 0 if none. It stays readable until the next
@@ -7894,7 +7901,9 @@ impl HostList {
             return None;
         }
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer(256)?;
+        // 256 bytes per list: placed together (`crate::card_pool`).
+        let host = host()?;
+        let buffer = crate::card_pool::buffer(&host.device, 256).or_else(|| host.uav_buffer(256))?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
     }
@@ -7975,7 +7984,8 @@ impl HostList {
             .saturating_mul(2)
             .max(needed)
             .next_multiple_of(64 << 10);
-        let buffer = host()?.uav_buffer(alloc)?;
+        let host = host()?;
+        let buffer = crate::card_pool::buffer(&host.device, alloc).or_else(|| host.uav_buffer(alloc))?;
         name(&buffer, || format!("indirect arguments {alloc:#x}"));
         let old = slot.replace((buffer.clone(), alloc));
         drop(slot);
@@ -8117,6 +8127,32 @@ impl HostList {
     /// memory at `from`.
     pub(crate) fn defer_host_read(&self, from: usize, len: usize, work: impl Fn() + Send + 'static) {
         self.deferred().copies.push(Step::Host(Box::new(work), (from, from + len)));
+    }
+
+    /// A copy or resolve this list records writes subresource `sub` (`None`:
+    /// every one) of title texture `resource` on the host. Its host copy
+    /// learns it at once, for the uploads asked for from here on
+    /// (`crate::texture::upload_from`), and once more when this list is
+    /// submitted, for the uploads of the lists submitted after it
+    /// (`crate::texture::PreludeUpload::finish_refresh`). The list holds the
+    /// host copy until it is reset, as it does every texture it names.
+    pub(crate) fn note_gpu_written(&self, resource: crate::object::This, sub: Option<u32>) {
+        if !crate::texture::keep_gpu_written() {
+            return;
+        }
+        let Some(copy) = crate::resource::made_copy(resource) else {
+            return;
+        };
+        let written = copy.gpu_written.record(sub);
+        if written == 0 {
+            return;
+        }
+        let mut deferred = self.deferred();
+        match deferred.copied_into.last_mut() {
+            // (A bake copies level after level into one texture.)
+            Some((last, mask)) if std::sync::Arc::ptr_eq(last, &copy) => *mask |= written,
+            _ => deferred.copied_into.push((copy, written)),
+        }
     }
 
     /// Brings a texture's staging buffer up to date when the list is
@@ -8329,6 +8365,14 @@ impl HostList {
             if let Some(first_upload) = claimed {
                 uploads.push((upload, first_upload));
             }
+        }
+        // What this list's copies and resolves write is written for the lists
+        // submitted after it: their uploads leave those levels out. Told only
+        // now: this list's own uploads, decided above, run on its prelude,
+        // before its copies. (A list submitted again tells it again, which
+        // changes nothing.)
+        for (copy, written) in &self.deferred().copied_into {
+            copy.gpu_written.submit(*written);
         }
         (uploads, prepared)
     }

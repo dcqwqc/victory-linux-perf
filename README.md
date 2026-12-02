@@ -24,14 +24,15 @@ Requirements:
 
 ## Playing
 
-`./play.sh` is `./run.sh play` with the settings measured best: the Series S profile, the PC's FidelityFX upscaler, write-combined title memory in VRAM, a 30 fps cap, a borderless window and mouse look. `./play.sh --help` lists each setting with its reason. Any `VAR=value` argument overrides one; plain `./run.sh play` uses the runtime's own defaults.
+`./play.sh` is `./run.sh play` with the settings measured best: the Series S profile rendering 1280x720, the PC's FidelityFX upscaler (FSR 4.1 after `./setup.sh fsr4`, RDNA 2 and newer) to 2560x1440, write-combined title memory in VRAM, a borderless window and mouse look, uncapped. `./play.sh --help` lists each setting with its reason. Any `VAR=value` argument overrides one; plain `./run.sh play` uses the runtime's own defaults.
 
-On a 2560x1440 screen there are two working choices:
+On a 2560x1440 screen there are three working choices (median frame time while the camera turns through the open world):
 
 | Command | Picture | Frame time |
 |---|---|---|
-| `./play.sh` | Series S, 1080p output scaled to the screen | ~35 ms |
-| `./play.sh CONSOLE=series-x VICTORY_OUTPUT=2560x1440 VICTORY_RENDER_SCALE=1.0 VICTORY_LEGACY_UI=1` | Series X, native 1440p, UI laid out at 4K and scaled | ~50 ms |
+| `./play.sh` | Series S, 1280x720 upscaled by FSR 4 to 1440p | ~47 ms |
+| `./play.sh VICTORY_OUTPUT=1920x1080 VICTORY_FFX_SCALE= VICTORY_LEGACY_UI=0` | Series S, 1080p output scaled to the screen | about the same |
+| `./play.sh CONSOLE=series-x VICTORY_FFX_SCALE=` | Series X, 1706x960 upscaled by its own upscaler to 1440p | ~60 ms |
 
 ### Measured
 
@@ -39,11 +40,13 @@ Ryzen 7 5800X3D, Radeon RX 6900 XT 16 GB on PCIe 3.0 x16 with Resizable BAR, Mes
 
 | Setup | Median | Notes |
 |---|---|---|
-| Series S, `./play.sh` settings | 33.5 ms | 34.0 ms before lazy mapping |
+| Series S, the earlier `./play.sh` settings (1080p output, 30 fps cap) | 33.5 ms | 34.0 ms before lazy mapping; standing, not turning |
+| Series S, 1280x720 to 1440p with FSR 4.1.1 | 45.8–48.0 ms p50 | camera turning, MangoHud, three runs |
+| Series X, 1706x960 to 1440p | 59.0–61.1 ms p50 | camera turning, MangoHud, two runs |
 | Series X, 2560x1440 native | 50.6 ms | p90 57.7 ms |
 | Series X, 2560x1440 upscaled vs native | 55.1 vs 55.3 ms | an earlier build; card time does not follow the pixel count |
 
-On this card the frame waits on memory traffic over PCIe, not on pixels; the console profile matters more than the resolution.
+On this card the frame waits on the title's processor work and on memory traffic over PCIe, not on pixels: the console profile matters more than the resolution, and freeing VRAM for the game gains nothing (with the desktop's apps closed the same 1.65 GB of title memory sat in VRAM and the frames were no faster).
 
 ## Controls
 
@@ -61,12 +64,14 @@ Put them in `run.conf` or on the command line (`./run.sh play KEY=VAL`, `./play.
 | `CONSOLE` | `series-x` | `series-s`: the Series S profile (`./play.sh` uses it) |
 | `PROTON` | auto-detected | Proton folder (the one containing `files/bin/wine`) |
 | `USE_SYSTEM_WINE` | `0` | `1`: system `wine` instead of Proton |
-| `VICTORY_OUTPUT` | `2560x1440` on Series X | output size; unset on Series S, which stops at load at 2560x1440 |
+| `VICTORY_OUTPUT` | `2560x1440` on Series X | output size (`./play.sh`: `2560x1440`); on Series S at 2560x1440 only with `VICTORY_FFX_SCALE=0.5` |
+| `VICTORY_FFX_SCALE` | unset (2/3) | Series S: FidelityFX's render scale, `0.5` to `1.0` (`./play.sh`: `0.5`, 1280x720 at 1440p; larger renders at 1440p stop at load) |
 | `VICTORY_RENDER_SCALE` | unset (2/3) | Series X: the title's upscaler's scale, `0.5` to `1.0` |
+| `VICTORY_TITLE_POOL_MB` | unset (6236) | Series X: the title's page pool in MiB, `3977` to `10240`, with its address windows grown to match |
 | `VICTORY_LEGACY_UI` | off | `1`: UI laid out on the 4K stage and scaled to the output |
 | `VICTORY_WINDOW` | framed | `borderless`: frameless window over the primary screen |
 | `VICTORY_FRAME_INTERVAL_MS` | `0` | frame cap in ms (`33`: 30 fps) |
-| `VICTORY_FIDELITYFX_HOST` | off | `1`: the PC's FidelityFX upscaler serves the title's (needs `./setup.sh fsr4`) |
+| `VICTORY_FIDELITYFX_HOST` | off | `1`: the PC's FidelityFX upscaler serves the title's: FSR 4.1 on RDNA 2 and newer after `./setup.sh fsr4` |
 | `VICTORY_FSR_4K` | unset | `performance`, `balanced` or `quality`: FSR to 4K (needs `./setup.sh fsr4`) |
 | `VICTORY_UNIFIED_VRAM_MB` | `1024` | MiB of write-combined title memory in VRAM (`0`: no cap; `./play.sh`: `10240`) |
 | `VICTORY_PHYSICAL_TO_CARD` | off | `1`: the pool of physical pages the title maps only for the card moves to VRAM (`./play.sh`: on; −1.8 ms a frame measured) |
@@ -81,19 +86,33 @@ Put them in `run.conf` or on the command line (`./run.sh play KEY=VAL`, `./play.
 | `VICTORY_EARLY_ALL` | off | `1`: prepare every pipeline when the title creates it (fewer hitches) |
 | `VICTORY_NAN_GUARD` | off | `1`: clamp NaN and infinite pixel colours (re-run `./run.sh shaders`) |
 | `VICTORY_EARLY_DEPTH` | off | `1`: early depth test on eligible pixel shaders (re-run `./run.sh shaders`) |
+| `VICTORY_SMART_BARRIERS` | off | `1`: a wait for work that only read before flushes no cache (write after read); about 20 % fewer frames of 100 ms or more in the camera sweep, still being play-tested |
+| `VICTORY_MESH_ONE_DIM` | on | `0`: indirect mesh records multiplied by their y and z counts as before (sand and some terrain then render black) |
 | `VICTORY_TEXTURE_ROOM_PERCENT` | `86` | texture admission ceiling, % of the VRAM budget |
 | `VICTORY_AMBIENT_MOST` | `2.2` | most light from diffuse probes with ray tracing off |
+| `VICTORY_AMBIENT_ALPHA` | `1` | dust, smoke and glass indoors: their light volume is held to this multiple of the light around, so the walls' sky light does not turn them into white specks and haze (`0`: the title's own; with ray tracing off) |
 | `VICTORY_DSTORAGE_CACHE_MB` | `2048` (`run.sh`) | MiB of the title's decoded file reads kept and copied again when asked for again (`0`: none); about 6,700 a second come from it while the camera turns |
 | `VICTORY_RECORDS` | on | `0`: descriptor records off |
 | `VICTORY_STAND_IN_REMAKE` | auto | stand-in views made anew, not copied (auto: where the host's views are 64 bytes) |
 | `VICTORY_TITLE_WATCHDOG` | off | `1`: the title's hang handlers (a cross-queue wait's and its heartbeat watchdog) stop the run as on the console |
 | `VICTORY_SKIP_BINK` | off | `1`: skip the title's movies that play once (logos, intro); `all`: the looping menu backgrounds too (they stay dark) |
+| `VICTORY_QUAD_GUARD` | off | `1`: pixel quad reads (DPP) take only from lanes that ran the block; `2`: pixel `ds_swizzle` quad reads too. Glass drawn by one pixel shader otherwise shows coloured blocks (re-run `./run.sh shaders`) |
+| `VICTORY_KILL_CONTINUE` | off | `1`: a pixel the title kills runs on as a quad helper (a demote, not discard and return), so later 2x2 quad reads see its values. Frosted windows otherwise blink with grey lines and dot grids. Changes every pixel program with a kill (they are translated again) |
+| `VICTORY_GLASS_DITHER_OFF` | off | `1`: the house window glass program takes one light-grid cell for every pixel (its 32-lane dither breaks on 64-lane waves: stripes that blink every other frame); the console's per-pixel dither is lost |
+| `VICTORY_GLASS_DIRT_OPACITY` | off | e.g. `0.4`: the house window glass program's dirt opacity held at that value (hides grey drips; other windows' smears stay) |
+| `VICTORY_KEEP_GPU_WRITTEN` | on | `0`: an upload from title memory may overwrite levels a GPU copy wrote into a texture (the baked decorations on faces and shirts showed confetti) |
+| `VICTORY_BC7_DICTIONARY` | on | `0`: the old reading of the BC7 table's entries (31 indices, one pixel early) |
+| `VICTORY_LOD_SCALE` | off | e.g. `0.35`: how far detailed models reach (1.0, the title's, is 1,000 m; 0.05 to 1.0); fewer draws, more pop-in. Kept against the title's later resets |
+| `VICTORY_SMALL_CULL` | off | e.g. `2.5`: small objects go sooner the higher it is (the title's 1.0; 0.25 to 16) |
+| `VICTORY_VEHICLE_LOD_BIAS` | off | e.g. `0.5`: simpler distant vehicles the higher it is (the title's 0.0; -2 to 4) |
+| `VICTORY_CARD_POOL` | on | `0`: buffers of 256 KiB or less made for the card (indirect batches, budgets, arguments) each get a committed resource of their own again; on, they share 4 MiB heaps (the driver gives every committed buffer 256 KiB of the card) |
 | `VICTORY_BVH_BUILDER` | off | `1`: experimental ray tracing |
 | `VICTORY_LOOP_CAPS` | off | `<hash>=<cap>[,…]`: a lower loop limit for the named shaders (16 hex digits from the log), e.g. `a1b20bc47e3c9597=512,e8c962358d862e3f=512` for the ray traversal lanes stuck on bad nodes; ray tracing only |
 | `VICTORY_SWEEP_SETTLE` | off | `1`: the sweep of idle host objects first waits until the card has run everything sent (the card runs empty every 1.5 s, a long frame each time), as before |
 | `VICTORY_PANEL` | `1` | `compact` or `0`: the panel's initial state |
 | `SAFE` | `0` | `1`: conservative fallback switches |
 | `MUTE` | `0` | `1`: no audio |
+| `VICTORY_AUDIO_RT` | `1` | `0`: the title's audio threads keep the priority Wine gives them. On: `tools/audio-rt.py` moves them to real-time priority (`SCHED_RR`) while the title plays, so a CPU the title saturates does not make the sound crackle with every frame dip. Needs a real-time limit (`ulimit -r`) of at least 10 |
 
 The switches of the shared memory are in [docs/unified-memory.md](docs/unified-memory.md#switches).
 
@@ -101,7 +120,7 @@ How frame times, GPU timings (RGP), GPU memory (RMV) and the kernel's GPU schedu
 
 ## Known issues
 
-- **Series S at 2560x1440.** Series S with `VICTORY_OUTPUT=2560x1440` stops at load: a memory pool of the title's is sized for 1080p. Use Series S at 1920x1080 (scaled by the window) or Series X.
+- **Series S at 2560x1440** loads only with a 1280x720 render (`VICTORY_FFX_SCALE=0.5`, the `./play.sh` default): a larger render runs a title memory pool sized for Series S out at load.
 - **`VICTORY_LAZY_CARD=1` is broken**: ground and buildings go missing or black. Off by default.
 - **Ray tracing** (`VICTORY_BVH_BUILDER=1`) is experimental and costly; some ray-tracing shaders hang RADV's compiler and are skipped (`warm-bad.txt`).
 - **Resolution does not buy speed** on PCIe 3.0: see [Measured](#measured).
@@ -140,9 +159,13 @@ Every change carried here keeps its author in git; ported commits name their sou
 - **ryuki** ([YukiRyuu/RYUKI-7900XT](https://github.com/YukiRyuu/RYUKI-7900XT)), from Op-lite's OP-lite: the mimalloc build feature.
 - **codec-d** (cool_fox fork): two presented planes composed into one image (`VICTORY_PLANES`).
 - [PastiiJay/klbf-lab](https://github.com/PastiiJay/klbf-lab) (Op-lite's `VICTORY_PLANE_NOW`): the stale presented plane.
+- **Ported from [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem)** (2 Dec 2026), each under its author: **psy** (the BC7 table read as BCPack.dll reads it), an author committing as Unverified (`VICTORY_KEEP_GPU_WRITTEN`: a GPU copy's levels kept from later uploads), **ramc1312** (`VICTORY_QUAD_GUARD`), **TreXito** (warm leaves out only pipelines the compiler crashed or hung on), **coil111** (a stale frame number keeps the wait budget), **nullish-cat** (vkd3d: descriptor copies from sources with no cached tag), **itsachudknocklife** (`VICTORY_LOD_SCALE`, `VICTORY_SMALL_CULL`, `VICTORY_VEHICLE_LOD_BIAS`, from ToLIManl/VIctory-Hydra and American Victory through anoyarou/VIctory-RDNA4-linux), **Luniiya** (pipeline cache writes no longer wait on the disk during play), **Bushyon** (small device-local buffers placed together, `VICTORY_CARD_POOL`), **Spel0** (`VICTORY_AMBIENT_ALPHA`: the light of dust and smoke indoors bounded, after KyleS98/VIctory-Neo and ProjectLeonida/mandy), **Arvi23** (`VICTORY_AUDIO_RT`: the title's audio threads at real-time priority), **victorizando-byte** (a texture whose writes nothing watches is not read back from the card every frame), **kyle41313** (`VICTORY_KILL_CONTINUE`, `VICTORY_GLASS_DITHER_OFF`, `VICTORY_GLASS_DIRT_OPACITY`: the house windows' lines, stripes and drips), **Ekabusto** (the title's Opus packets decoded on a thread of their connection, as the console's decoder runs beside the CPU), **hnpf** (keyboard and mouse: the radial wheel with the mouse and the scroll wheel, R and F in the wheel, scope zoom, the plane's controls, the left trigger, the arrow keys as the D-pad).
 - **Skrills68** ([Skrills68/Valhalla-xmem](https://github.com/Skrills68/Valhalla-xmem) 23c507b25): mouse look (`VICTORY_KBM_PC`), the pad dead zone and scripted keys in release builds.
 - [fxceless/victory-fork](https://github.com/fxceless/victory-fork) c36971b2, [DexNom/VIctory](https://github.com/DexNom/VIctory) bc3cd4b0, [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD) 18e57db8, victory-amd 4436f8f1: the fixes named after them in the code.
 - [XCL](https://github.com/ivall/xcl) by **ivall**: emulation of the console CPU's instructions a PC may lack (`crates/victory-loader/src/console_insn*.rs`; see License).
+- **zeex64** ([ReTerryDavis/ReVIctory](https://github.com/ReTerryDavis/ReVIctory) f165475, through VIctory-xmem PR #45): indirect mesh records run one-dimensional (black sand and terrain).
+- **OliWoly** (VIctory-xmem PR #13, after VI-BR-PORT ed21d00d): early depth for the Series X cell-window prepass.
+- **Xayia/cadyx** ([Xayia/VIctory-xmem-cadyx](https://github.com/Xayia/VIctory-xmem-cadyx) 4c358a1a8): waits after reads alone flush no cache (`VICTORY_SMART_BARRIERS`).
 - [hotdaduska/hotscarlett](https://git.ctag-cf.com/hotdaduska/hotscarlett), [Neptune](https://github.com/zm0kiemedia/Neptune_VI) 25fbf69 and [myokex/victory-amd](https://github.com/myokex/victory-amd) c3723f3: `VICTORY_NAN_GUARD`, `VICTORY_EARLY_DEPTH` and DirectStorage worker tuning, through coasting; proneonn/Vertex: native keyboard and mouse, pool reclamation and VRAM tuning ideas, through coasting.
 - Credited by the upstreams above: [avatarmanz](https://github.com/avatarmanz/VIctory-7900XTX), [fxceless](https://github.com/fxceless/victory-fork), [DexNom](https://github.com/DexNom/VIctory), [Belobug](https://github.com/Belobug/VIctory-Belobug-AMD), [FQY55kai](https://github.com/FQY55kai/ZJOU-VICTORY), [myokex](https://github.com/myokex/victory-amd), [triippywhale](https://github.com/triippywhale/VIctory-7900XTX), [trustno1-coder](https://github.com/trustno1-coder/VIctory-NVIDIA), [PastiiJay](https://github.com/PastiiJay/klbf-lab), SmokinDoinkV1, Geckomacabre and cxy0072019-sketch.
 
