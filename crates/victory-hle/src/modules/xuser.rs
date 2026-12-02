@@ -1,10 +1,10 @@
 //! XUser: one offline local user, signed in, never a guest, with every
 //! privilege. Served as the user provider's objects from `QueryApiImpl`;
-//! adding a user completes through `xasync` like any other async call. No
-//! input device is associated with the user (there are none, `gameinput`).
+//! adding a user completes through `xasync` like any other async call.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::xasync::{self, AsyncBlock, ProviderData};
 use super::xgameruntime::{
@@ -61,6 +61,7 @@ const GAMERTAG: &str = "Player";
 /// The only user; a handle is its address, duplicating and closing are free.
 pub struct User;
 static USER: User = User;
+static SIGNED_IN: AtomicBool = AtomicBool::new(false);
 type Handle = *const User;
 
 fn user() -> Handle {
@@ -106,7 +107,13 @@ extern "system" fn add_provider(op: u32, data: *const ProviderData) -> HRESULT {
     let data = unsafe { &*data };
     match op {
         BEGIN => xasync::XAsyncComplete(data.block, S_OK, size_of::<Handle>()),
-        GET_RESULT => return put(data.buffer.cast::<Handle>(), user()),
+        GET_RESULT => {
+            let hr = put(data.buffer.cast::<Handle>(), user());
+            if hr == S_OK {
+                SIGNED_IN.store(true, Ordering::Release);
+            }
+            return hr;
+        }
         _ => {}
     }
     S_OK
@@ -247,8 +254,7 @@ extern "system" fn token_result(
     xasync::XAsyncGetResult(block, (&raw const TOKEN).cast(), size, buffer, used)
 }
 
-/// The user never changes and no device is ever associated, so these
-/// callbacks are never called.
+/// The offline user is stable; change callbacks are not implemented.
 extern "system" fn register(
     _: This,
     _queue: *const c_void,
@@ -262,9 +268,36 @@ extern "system" fn unregister(_: This, _token: u64, _wait: bool) -> bool {
     true
 }
 
-/// No input device belongs to a user.
-extern "system" fn find_for_device(_: This, _device: *const c_void, _: *mut Handle) -> HRESULT {
-    USER_NOT_FOUND
+fn associated_user(
+    signed_in: bool,
+    device: Option<&[u8; 32]>,
+    out: *mut Handle,
+    connected: impl FnOnce(&[u8; 32]) -> bool,
+) -> HRESULT {
+    if out.is_null() {
+        return xasync::E_INVALIDARG;
+    }
+    unsafe { out.write(std::ptr::null()) };
+    let Some(id) = device else {
+        return xasync::E_INVALIDARG;
+    };
+    if signed_in && connected(id) {
+        put(out, user())
+    } else {
+        USER_NOT_FOUND
+    }
+}
+
+extern "system" fn find_for_device(_: This, device: *const [u8; 32], out: *mut Handle) -> HRESULT {
+    let id = unsafe { device.as_ref() };
+    let hr = associated_user(
+        SIGNED_IN.load(Ordering::Acquire),
+        id,
+        out,
+        super::gameinput::connected_local_device,
+    );
+    tracing::info!(hr = format_args!("{hr:#x}"), "XUserFindForDevice");
+    hr
 }
 
 // Unset slots (no title seen calls them): maximum users, gamer pictures,
@@ -328,6 +361,35 @@ mod tests {
     use super::*;
     use crate::modules::xasync::E_NOT_SUFFICIENT_BUFFER;
     use crate::modules::xgameruntime::method as slot;
+
+    #[test]
+    fn association_requires_signin_and_a_connected_device() {
+        let id = [1u8; 32];
+        let mut handle = user();
+        assert_eq!(
+            associated_user(false, Some(&id), &mut handle, |_| true),
+            USER_NOT_FOUND
+        );
+        assert!(handle.is_null());
+        assert_eq!(
+            associated_user(true, Some(&id), &mut handle, |_| false),
+            USER_NOT_FOUND
+        );
+        assert!(handle.is_null());
+        assert_eq!(
+            associated_user(true, None, &mut handle, |_| true),
+            xasync::E_INVALIDARG
+        );
+        assert_eq!(
+            associated_user(true, Some(&id), std::ptr::null_mut(), |_| true),
+            xasync::E_INVALIDARG
+        );
+        assert_eq!(
+            associated_user(true, Some(&id), &mut handle, |actual| actual == &id),
+            S_OK
+        );
+        assert_eq!(handle, user());
+    }
 
     #[test]
     fn a_gamertag_without_a_suffix_has_an_empty_modern_suffix() {

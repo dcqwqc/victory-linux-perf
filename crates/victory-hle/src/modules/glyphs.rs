@@ -23,9 +23,58 @@ fn family(mode: &str) -> Family {
     }
 }
 
-fn choose(mode: Family, pad: bool, sony: bool) -> Family {
+/// Last meaningful physical input before the cached prompt movie is loaded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Activity {
+    #[default]
+    Unknown,
+    KeyboardMouse,
+    Controller,
+}
+
+fn next_activity(previous: Activity, keyboard_mouse: bool, controller: bool) -> Activity {
+    match (keyboard_mouse, controller) {
+        (true, false) => Activity::KeyboardMouse,
+        (false, true) => Activity::Controller,
+        // A tie must not make the glyph family oscillate.
+        _ => previous,
+    }
+}
+
+#[cfg(windows)]
+static ACTIVITY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(windows)]
+fn last_activity() -> Activity {
+    match ACTIVITY.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Activity::KeyboardMouse,
+        2 => Activity::Controller,
+        _ => Activity::Unknown,
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn note_activity(keyboard_mouse: bool, controller: bool) {
+    if keyboard_mouse == controller {
+        return;
+    }
+    let previous = last_activity();
+    let next = next_activity(previous, keyboard_mouse, controller);
+    if next != previous {
+        ACTIVITY.store(
+            match next {
+                Activity::Unknown => 0,
+                Activity::KeyboardMouse => 1,
+                Activity::Controller => 2,
+            },
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+}
+
+fn choose(mode: Family, pad: bool, sony: bool, activity: Activity) -> Family {
     match mode {
-        Family::Auto if !pad => Family::Pc,
+        Family::Auto if !pad || activity == Activity::KeyboardMouse => Family::Pc,
         Family::Auto if sony => Family::Ps,
         Family::Auto => Family::Xbox,
         explicit => explicit,
@@ -59,6 +108,7 @@ fn load() -> Option<Vec<u8>> {
         mode,
         mode == Family::Auto && super::gameinput::prompt_pad_connected(),
         sony,
+        last_activity(),
     );
     let (file, variable) = match selected {
         Family::Pc => ("pc_prompt_glyphs.gfx", "VICTORY_PC_GLYPHS"),
@@ -104,11 +154,34 @@ mod tests {
     use super::*;
     #[test]
     fn selection() {
-        assert_eq!(choose(family("auto"), false, false), Family::Pc);
-        assert_eq!(choose(family("auto"), true, false), Family::Xbox);
-        assert_eq!(choose(family("auto"), true, true), Family::Ps);
-        assert_eq!(choose(family("ps"), false, false), Family::Ps);
-        assert_eq!(choose(family("off"), false, false), Family::Xbox);
+        use Activity::*;
+        assert_eq!(choose(family("auto"), false, false, Unknown), Family::Pc);
+        assert_eq!(choose(family("auto"), true, false, Unknown), Family::Xbox);
+        assert_eq!(choose(family("auto"), true, true, Unknown), Family::Ps);
+        assert_eq!(
+            choose(family("auto"), true, true, KeyboardMouse),
+            Family::Pc
+        );
+        assert_eq!(choose(family("auto"), true, true, Controller), Family::Ps);
+        assert_eq!(choose(family("auto"), false, true, Controller), Family::Pc);
+        assert_eq!(
+            choose(family("ps"), false, false, KeyboardMouse),
+            Family::Ps
+        );
+        assert_eq!(
+            choose(family("off"), false, false, KeyboardMouse),
+            Family::Xbox
+        );
+    }
+
+    #[test]
+    fn only_meaningful_exclusive_input_changes_activity() {
+        use Activity::*;
+        assert_eq!(next_activity(Unknown, false, false), Unknown);
+        assert_eq!(next_activity(Unknown, true, false), KeyboardMouse);
+        assert_eq!(next_activity(KeyboardMouse, false, true), Controller);
+        assert_eq!(next_activity(Controller, true, true), Controller);
+        assert_eq!(next_activity(KeyboardMouse, false, false), KeyboardMouse);
     }
     #[test]
     fn strict_match() {

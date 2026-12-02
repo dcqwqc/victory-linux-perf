@@ -136,14 +136,46 @@ pub(crate) fn mouse_look_available() -> bool {
 }
 
 #[cfg(windows)]
-pub(crate) fn pc_scroll(_delta: i16) {}
+static SCROLL_PULSE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(any(windows, test))]
+fn scroll_pulse(delta: i16, timestamp: u64) -> u64 {
+    if delta == 0 {
+        return 0;
+    }
+    (timestamp.saturating_add(80_000) << 2) | if delta > 0 { 1 } else { 2 }
+}
+
+#[cfg(any(windows, test))]
+fn scroll_buttons(pulse: u64, timestamp: u64) -> u32 {
+    if pulse >> 2 <= timestamp {
+        return 0;
+    }
+    match pulse & 3 {
+        1 => UP,
+        2 => DOWN,
+        _ => 0,
+    }
+}
 
 #[cfg(windows)]
-pub(crate) fn clear_pc_scroll() {}
+pub(crate) fn pc_scroll(delta: i16) {
+    if delta != 0 && mouse_look_available() {
+        SCROLL_PULSE.store(scroll_pulse(delta, now()), Ordering::Release);
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn clear_pc_scroll() {
+    SCROLL_PULSE.store(0, Ordering::Release);
+}
+
+#[cfg(windows)]
+static CLIP_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(windows)]
 pub(crate) fn take_clip_pending() -> bool {
-    false
+    CLIP_PENDING.swap(false, Ordering::AcqRel)
 }
 
 /// Parses an opt-in boolean environment variable (`1`, `true`, `yes`, `on`,
@@ -183,9 +215,78 @@ fn mouse_sens() -> f32 {
 /// itself does not fire (no RT): it only captures.
 #[cfg(windows)]
 fn mouse_autolock() -> bool {
-    static ON: LazyLock<bool> =
-        LazyLock::new(|| std::env::var("VICTORY_MOUSE_AUTOLOCK").map_or(true, |v| parse_env_flag(&v)));
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var("VICTORY_MOUSE_AUTOLOCK").map_or(true, |v| parse_env_flag(&v))
+    });
     *ON
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum CapturePreference {
+    #[default]
+    Automatic,
+    MenuReleased,
+    ManuallyReleased,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct MouseCapture {
+    preference: CapturePreference,
+    menu_was_down: bool,
+    toggle_was_down: bool,
+    lmb_was_down: bool,
+}
+
+#[cfg(any(windows, test))]
+impl MouseCapture {
+    fn update(
+        &mut self,
+        locked: bool,
+        menu_down: bool,
+        toggle_down: bool,
+        lmb_down: bool,
+        auto_capture: bool,
+    ) -> Option<bool> {
+        let menu_pressed = menu_down && !self.menu_was_down;
+        let toggle_pressed = toggle_down && !self.toggle_was_down;
+        let clicked = lmb_down && !self.lmb_was_down;
+        self.menu_was_down = menu_down;
+        self.toggle_was_down = toggle_down;
+        self.lmb_was_down = lmb_down;
+        if menu_down {
+            if menu_pressed {
+                self.preference = match self.preference {
+                    CapturePreference::MenuReleased => CapturePreference::Automatic,
+                    _ => CapturePreference::MenuReleased,
+                };
+            }
+            return locked.then_some(false);
+        }
+        if toggle_pressed {
+            self.preference = if locked {
+                CapturePreference::ManuallyReleased
+            } else {
+                CapturePreference::Automatic
+            };
+            return Some(!locked);
+        }
+        if locked {
+            return None;
+        }
+        if clicked && auto_capture {
+            self.preference = CapturePreference::Automatic;
+            return Some(true);
+        }
+        if auto_capture && self.preference == CapturePreference::Automatic {
+            return Some(true);
+        }
+        if !auto_capture && self.preference == CapturePreference::Automatic {
+            self.preference = CapturePreference::ManuallyReleased;
+        }
+        None
+    }
 }
 
 /// The dead zone of a pad's sticks, a share of their travel
@@ -200,7 +301,9 @@ fn pad_deadzone() -> f32 {
 /// The dead zone `text` asks for (none if it is no number from 0 up to 1).
 #[cfg(any(windows, test))]
 fn deadzone_of(text: Option<&str>) -> f32 {
-    text.and_then(|s| s.trim().parse::<f32>().ok()).filter(|v| (0.0..1.0).contains(v)).unwrap_or(0.0)
+    text.and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| (0.0..1.0).contains(v))
+        .unwrap_or(0.0)
 }
 
 /// An axis at `v` with a dead zone: nothing inside it, and from its edge on
@@ -270,21 +373,42 @@ struct StickCurve {
 
 #[cfg(any(windows, test))]
 impl StickCurve {
-    const MEASURED: Self = Self { deadzone: 0.2, exponent: 3.15, max_deg: 3.67 };
+    const MEASURED: Self = Self {
+        deadzone: 0.2,
+        exponent: 3.15,
+        max_deg: 3.67,
+    };
 
     #[cfg(windows)]
     fn get() -> Self {
         static CURVE: LazyLock<StickCurve> = LazyLock::new(|| {
             let var = |name: &str, ok: fn(f32) -> bool, default: f32| {
-                std::env::var(name).ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|&v| v.is_finite() && ok(v)).unwrap_or(default)
+                std::env::var(name)
+                    .ok()
+                    .and_then(|v| v.trim().parse::<f32>().ok())
+                    .filter(|&v| v.is_finite() && ok(v))
+                    .unwrap_or(default)
             };
             let m = StickCurve::MEASURED;
             let curve = StickCurve {
-                deadzone: var("VICTORY_MOUSE_DEADZONE", |v| (0.0..0.9).contains(&v), m.deadzone),
-                exponent: var("VICTORY_MOUSE_CURVE", |v| (0.2..=8.0).contains(&v), m.exponent),
+                deadzone: var(
+                    "VICTORY_MOUSE_DEADZONE",
+                    |v| (0.0..0.9).contains(&v),
+                    m.deadzone,
+                ),
+                exponent: var(
+                    "VICTORY_MOUSE_CURVE",
+                    |v| (0.2..=8.0).contains(&v),
+                    m.exponent,
+                ),
                 max_deg: var("VICTORY_MOUSE_MAX_DEG", |v| v > 0.0, m.max_deg),
             };
-            tracing::info!(deadzone = curve.deadzone, exponent = curve.exponent, max_deg = curve.max_deg, "mouse look: the title's stick curve");
+            tracing::info!(
+                deadzone = curve.deadzone,
+                exponent = curve.exponent,
+                max_deg = curve.max_deg,
+                "mouse look: the title's stick curve"
+            );
             curve
         });
         *CURVE
@@ -316,13 +440,25 @@ impl MouseLook {
     const STALE: Duration = Duration::from_millis(250);
 
     fn reset(&mut self) {
-        *self = Self { frame: self.frame, ..Self::default() };
+        *self = Self {
+            frame: self.frame,
+            ..Self::default()
+        };
     }
 
     /// One poll: `(dx, dy)` pixels moved over `dt`; `frame` the frames the
     /// title has begun so far.
     #[allow(clippy::too_many_arguments)]
-    fn step(&mut self, dx: i32, dy: i32, dt: Duration, frame: u64, curve: StickCurve, sens: f32, invert_y: bool) -> (f32, f32) {
+    fn step(
+        &mut self,
+        dx: i32,
+        dy: i32,
+        dt: Duration,
+        frame: u64,
+        curve: StickCurve,
+        sens: f32,
+        invert_y: bool,
+    ) -> (f32, f32) {
         let y_sign = if invert_y { 1.0 } else { -1.0 };
         let deg = Self::DEG_PER_PX * sens;
         let limit = curve.max_deg * (1.0 + Self::CARRY_FRAMES);
@@ -339,7 +475,11 @@ impl MouseLook {
             // rest waits for the next frames.
             let (px, py) = self.pending;
             let length = px.hypot(py);
-            let k = if length > curve.max_deg { curve.max_deg / length } else { 1.0 };
+            let k = if length > curve.max_deg {
+                curve.max_deg / length
+            } else {
+                1.0
+            };
             let (tx, ty) = (px * k, py * k);
             self.pending = (px - tx, py - ty);
             self.out = curve.stick(tx, ty);
@@ -377,7 +517,8 @@ impl MouseButtons {
             self.captured = [false; 3];
             return self.captured;
         }
-        for ((&is_down, prev), captured) in down.iter().zip(&mut self.prev).zip(&mut self.captured) {
+        for ((&is_down, prev), captured) in down.iter().zip(&mut self.prev).zip(&mut self.captured)
+        {
             if !is_down {
                 *captured = false;
             } else if !*prev && eligible {
@@ -513,24 +654,24 @@ fn pc_keyboard_with(keys: &[KeyState], driving: bool, extra_binds: &[(u8, Bind)]
             continue;
         }
         pad.buttons |= match key.virtual_key {
-            0x1B | b'P' => MENU,                   // Esc / P: Pause / Map
-            b'V' => VIEW,                          // V: Camera view
-            0x0D | 0xA0 | 0xA1 => A,               // Shift / Enter: Sprint / Confirm
-            0x20 if driving => RIGHT_SHOULDER,     // Space while driving: Handbrake (RB)
-            0x20 | b'X' => X,                      // Space on foot / X: Jump, Switch weapon
-            0x08 | b'R' => B,                      // R / Backspace: Reload / Melee / Back
-            b'F' | b'Y' => Y,                      // F / Y: Enter / Exit vehicle
-            0x09 => LEFT_SHOULDER,                 // Tab: Weapon wheel (LB)
-            b'Q' => RIGHT_SHOULDER,                // Q: Cover / Handbrake (RB)
-            0xA2 | 0xA3 => LEFT_STICK,             // Ctrl: Crouch / Stealth / Horn (LS)
-            b'E' if driving => LEFT_STICK,         // E while driving: Horn (LS)
-            b'E' => RIGHT,                         // E on foot: Interact (D-pad Right)
-            b'H' if driving => RIGHT,              // H while driving: Headlights (D-pad Right)
-            b'C' | 0x14 | b'H' => RIGHT_STICK,     // C / CapsLock / H: Look behind / Special (RS)
-            0x26 | b'M' => UP,                     // Up / M: Phone (D-pad Up)
-            0x28 | b'Z' => DOWN,                   // Down / Z: Minimap / Character wheel (D-pad Down)
-            0x25 | b'G' => LEFT,                   // Left / G: Context / Throw (D-pad Left)
-            0x27 => RIGHT,                         // Right arrow: D-pad Right
+            0x1B | b'P' => MENU,               // Esc / P: Pause / Map
+            b'V' => VIEW,                      // V: Camera view
+            0x0D | 0xA0 | 0xA1 => A,           // Shift / Enter: Sprint / Confirm
+            0x20 if driving => RIGHT_SHOULDER, // Space while driving: Handbrake (RB)
+            0x20 | b'X' => X,                  // Space on foot / X: Jump, Switch weapon
+            0x08 | b'R' => B,                  // R / Backspace: Reload / Melee / Back
+            b'F' | b'Y' => Y,                  // F / Y: Enter / Exit vehicle
+            0x09 => LEFT_SHOULDER,             // Tab: Weapon wheel (LB)
+            b'Q' => RIGHT_SHOULDER,            // Q: Cover / Handbrake (RB)
+            0xA2 | 0xA3 => LEFT_STICK,         // Ctrl: Crouch / Stealth / Horn (LS)
+            b'E' if driving => LEFT_STICK,     // E while driving: Horn (LS)
+            b'E' => RIGHT,                     // E on foot: Interact (D-pad Right)
+            b'H' if driving => RIGHT,          // H while driving: Headlights (D-pad Right)
+            b'C' | 0x14 | b'H' => RIGHT_STICK, // C / CapsLock / H: Look behind / Special (RS)
+            0x26 | b'M' => UP,                 // Up / M: Phone (D-pad Up)
+            0x28 | b'Z' => DOWN,               // Down / Z: Minimap / Character wheel (D-pad Down)
+            0x25 | b'G' => LEFT,               // Left / G: Context / Throw (D-pad Left)
+            0x27 => RIGHT,                     // Right arrow: D-pad Right
             _ => 0,
         };
     }
@@ -548,6 +689,18 @@ struct PadState {
     left_y: f32,
     right_x: f32,
     right_y: f32,
+}
+
+#[cfg(any(windows, test))]
+fn prompt_pad_activity(pad: PadState, previous: PadState) -> bool {
+    let moved = |value: f32, old: f32| value.abs() >= 0.30 && (value - old).abs() >= 0.15;
+    pad.buttons & !previous.buttons != 0
+        || moved(pad.left_trigger, previous.left_trigger)
+        || moved(pad.right_trigger, previous.right_trigger)
+        || moved(pad.left_x, previous.left_x)
+        || moved(pad.left_y, previous.left_y)
+        || moved(pad.right_x, previous.right_x)
+        || moved(pad.right_y, previous.right_y)
 }
 
 /// One key held down: scan code (0xE0xx when extended), character, key.
@@ -590,7 +743,11 @@ fn fallback_for(keys: &[KeyState], pc_style: bool) -> PadState {
             0.0
         }
     };
-    let table: &[(u8, u32)] = if pc_style { &PC_BUTTONS } else { &FALLBACK_BUTTONS };
+    let table: &[(u8, u32)] = if pc_style {
+        &PC_BUTTONS
+    } else {
+        &FALLBACK_BUTTONS
+    };
     PadState {
         buttons: table
             .iter()
@@ -849,13 +1006,94 @@ impl Steer {
             step *= 2.0;
         }
         let gap = target - self.x;
-        self.x = if gap.abs() <= step { target } else { self.x + step * gap.signum() };
-        PadState { left_x: self.x, ..pad }
+        self.x = if gap.abs() <= step {
+            target
+        } else {
+            self.x + step * gap.signum()
+        };
+        PadState {
+            left_x: self.x,
+            ..pad
+        }
+    }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct ScrollKeys {
+    pending: VecDeque<u8>,
+    held: Option<(u8, u64)>,
+}
+
+#[cfg(windows)]
+impl ScrollKeys {
+    fn step(&mut self, now: u64, notches: &[i8]) -> Option<u8> {
+        let count = 64usize.saturating_sub(self.pending.len());
+        self.pending.extend(
+            notches
+                .iter()
+                .take(count)
+                .map(|&direction| if direction > 0 { 0x81 } else { 0x82 }),
+        );
+        if let Some((vk, until)) = self.held {
+            if now < until {
+                return Some(vk);
+            }
+            self.held = None;
+            return None;
+        }
+        let vk = self.pending.pop_front()?;
+        self.held = Some((vk, now.saturating_add(55_000)));
+        Some(vk)
+    }
+
+    fn clear(&mut self) {
+        self.pending.clear();
+        self.held = None;
+    }
+}
+
+#[cfg(windows)]
+fn optics_scroll_button(mask: u32, vk: u8) -> u32 {
+    match vk {
+        0x81 if mask & 0b0101 != 0 => UP,
+        0x82 if mask & 0b1010 != 0 => DOWN,
+        _ => 0,
+    }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct RadialScroll {
+    pending: VecDeque<i8>,
+    next: u64,
+}
+
+#[cfg(windows)]
+impl RadialScroll {
+    fn step(&mut self, now: u64, notches: &[i8]) -> Option<i8> {
+        let count = 64usize.saturating_sub(self.pending.len());
+        self.pending.extend(notches.iter().take(count).copied());
+        if now < self.next {
+            return None;
+        }
+        let direction = self.pending.pop_front()?;
+        self.next = now.saturating_add(120_000);
+        Some(direction)
+    }
+
+    fn clear(&mut self) {
+        self.pending.clear();
+        self.next = 0;
     }
 }
 
 struct State {
     slots: [Slot; DEVICES],
+    #[cfg(windows)]
+    prompt_pads: [Option<PadState>; PADS],
+    #[cfg(windows)]
+    prompt_mouse: PadState,
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
     pending: Vec<Event>,
@@ -871,10 +1109,11 @@ struct State {
     wheel_stick: mouse::WheelStick,
     /// Latched scroll wheel key (0x81 up / 0x82 down) and expiry timestamp (us).
     #[cfg(windows)]
-    wheel_hold: (u8, u64),
-    /// Latched map zoom direction (1=RT in / 2=LT out) and expiry timestamp (us).
+    wheel_hold: ScrollKeys,
     #[cfg(windows)]
-    zoom_hold: (u8, u64),
+    scroll_context: (bool, bool, bool, bool, u32, bool),
+    #[cfg(windows)]
+    radial_scroll: RadialScroll,
 }
 
 pub struct Hub {
@@ -928,6 +1167,10 @@ impl Hub {
             one_pad,
             state: Mutex::new(State {
                 slots: Default::default(),
+                #[cfg(windows)]
+                prompt_pads: Default::default(),
+                #[cfg(windows)]
+                prompt_mouse: PadState::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
@@ -937,9 +1180,11 @@ impl Hub {
                 #[cfg(windows)]
                 wheel_stick: mouse::WheelStick::default(),
                 #[cfg(windows)]
-                wheel_hold: (0, 0),
+                wheel_hold: ScrollKeys::default(),
                 #[cfg(windows)]
-                zoom_hold: (0, 0),
+                scroll_context: (false, false, false, false, 0, false),
+                #[cfg(windows)]
+                radial_scroll: RadialScroll::default(),
             }),
             returned: Condvar::new(),
         }));
@@ -965,7 +1210,10 @@ impl Hub {
                 let (woken, wake) = &WAKE;
                 let mut now = lock(woken);
                 if !*now {
-                    now = wake.wait_timeout(now, POLL).unwrap_or_else(PoisonError::into_inner).0;
+                    now = wake
+                        .wait_timeout(now, POLL)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0;
                 }
                 *now = false;
                 drop(now);
@@ -1044,14 +1292,34 @@ impl State {
         #[allow(unused_mut)]
         let mut keys = keys;
         #[cfg(windows)]
+        let mouse_activity;
+        #[cfg(windows)]
         let stand_in = if mouse::native_input() {
-            const WHEEL_HOLD_US: u64 = 55_000;
             let nm = mouse::read_native();
+            let mouse_sample = PadState {
+                buttons: u32::from(nm.buttons),
+                right_x: nm.stick[0],
+                right_y: nm.stick[1],
+                ..Default::default()
+            };
+            mouse_activity = prompt_pad_activity(mouse_sample, self.prompt_mouse)
+                || !nm.wheel.is_empty()
+                || nm
+                    .raw
+                    .0
+                    .unsigned_abs()
+                    .saturating_add(nm.raw.1.unsigned_abs())
+                    >= 4;
+            self.prompt_mouse = mouse_sample;
+            if !nm.focused {
+                self.wheel_hold.clear();
+                self.radial_scroll.clear();
+                self.menu_stepper.clear();
+                self.wheel_stick.clear();
+            }
             let in_menu = victory_loader::keyboard_events::IN_MENU.load(Ordering::Relaxed);
             let in_map = victory_loader::keyboard_events::IN_MAP.load(Ordering::Relaxed);
             let in_wheel = victory_loader::keyboard_events::IN_WHEEL.load(Ordering::Relaxed);
-
-            // Mouse buttons 1..5 -> F13..F17 on the title's keyboard device.
             for (bit, (vk, scan)) in [
                 (0x7cu8, 0x64u32),
                 (0x7d, 0x65),
@@ -1070,66 +1338,72 @@ impl State {
                     });
                 }
             }
-
-            // Mouse wheel -> native WheelUp/WheelDown (0x81/0x82) outside map,
-            // or RT/LT map zoom inside map, latched briefly so 20-30 FPS polls never miss notches.
-            if !in_map {
-                if nm.wheel > 0 {
-                    self.wheel_hold = (0x81, now + WHEEL_HOLD_US);
-                } else if nm.wheel < 0 {
-                    self.wheel_hold = (0x82, now + WHEEL_HOLD_US);
-                }
-                if self.wheel_hold.0 != 0 && now <= self.wheel_hold.1 {
-                    let vk = self.wheel_hold.0;
-                    let scan = if vk == 0x81 { 0x69 } else { 0x6a };
-                    if !keys.iter().any(|k| k.virtual_key == vk) {
-                        keys.push(KeyState {
-                            scan_code: scan,
-                            virtual_key: vk,
-                            ..Default::default()
-                        });
-                    }
-                } else {
-                    self.wheel_hold = (0, 0);
-                }
+            let radial = in_wheel && !in_map && nm.focused;
+            let optics_active = !in_map
+                && !radial
+                && nm.focused
+                && victory_loader::keyboard_events::OPTICS_ACTIVE.load(Ordering::Relaxed);
+            let optics = if optics_active {
+                victory_loader::keyboard_events::OPTICS_ZOOM.load(Ordering::Relaxed)
             } else {
-                self.wheel_hold = (0, 0);
+                0
+            };
+            let scroll_context = (in_menu, in_map, radial, optics_active, optics, nm.focused);
+            if self.scroll_context != scroll_context {
+                self.wheel_hold.clear();
+                self.radial_scroll.clear();
+                self.scroll_context = scroll_context;
             }
-
+            let mut optics_buttons = 0;
             let mut zoom = (0.0f32, 0.0f32);
-            if in_menu && in_map {
-                if nm.wheel > 0 {
-                    self.zoom_hold = (1, now + WHEEL_HOLD_US);
-                } else if nm.wheel < 0 {
-                    self.zoom_hold = (2, now + WHEEL_HOLD_US);
-                }
-                if self.zoom_hold.0 == 1 && now <= self.zoom_hold.1 {
-                    zoom.1 = 1.0; // RT = zoom in
-                } else if self.zoom_hold.0 == 2 && now <= self.zoom_hold.1 {
-                    zoom.0 = 1.0; // LT = zoom out
-                } else {
-                    self.zoom_hold = (0, 0);
+            if nm.focused && !radial {
+                if let Some(vk) = self.wheel_hold.step(now, &nm.wheel) {
+                    if in_map {
+                        if vk == 0x81 {
+                            zoom.1 = 1.0;
+                        } else {
+                            zoom.0 = 1.0;
+                        }
+                    } else {
+                        optics_buttons = optics_scroll_button(optics, vk);
+                        if optics_buttons == 0 {
+                            let scan = if vk == 0x81 { 0x69 } else { 0x6a };
+                            if !keys.iter().any(|k| k.virtual_key == vk) {
+                                keys.push(KeyState {
+                                    scan_code: scan,
+                                    virtual_key: vk,
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                    }
                 }
             } else {
-                self.zoom_hold = (0, 0);
+                self.wheel_hold.clear();
             }
-
-            let mut pad = PadState::default();
-            if in_menu && in_map {
-                self.wheel_stick.clear();
+            let mut pad = PadState {
+                buttons: optics_buttons,
+                ..Default::default()
+            };
+            if radial {
                 self.menu_stepper.clear();
-                pad.left_x = nm.stick[0];
-                pad.left_y = nm.stick[1];
-                pad.left_trigger = zoom.0;
-                pad.right_trigger = zoom.1;
-            } else if in_wheel {
-                self.menu_stepper.clear();
-                let (wx, wy) = self.wheel_stick.step(nm.raw, mouse::sensitivity());
+                let (mut wx, mut wy) = self.wheel_stick.step(nm.raw, mouse::sensitivity());
+                if let Some(direction) = self.radial_scroll.step(now, &nm.wheel) {
+                    (wx, wy) = self.wheel_stick.scroll(direction);
+                }
                 pad.right_x = wx;
                 pad.right_y = wy;
-            } else if in_menu {
+            } else if in_menu && !optics_active {
                 self.wheel_stick.clear();
-                pad.buttons |= self.menu_stepper.step(now, nm.raw);
+                if in_map {
+                    self.menu_stepper.clear();
+                    pad.left_x = nm.stick[0];
+                    pad.left_y = nm.stick[1];
+                    pad.left_trigger = zoom.0;
+                    pad.right_trigger = zoom.1;
+                } else {
+                    pad.buttons |= self.menu_stepper.step(now, nm.raw);
+                }
             } else {
                 self.menu_stepper.clear();
                 self.wheel_stick.clear();
@@ -1138,8 +1412,13 @@ impl State {
             }
             pad
         } else if mouse::enabled() {
-            self.steer.smooth(mouse::read(&keys), now, key_steer_ms())
+            let mouse_sample = mouse::read(&keys);
+            mouse_activity = prompt_pad_activity(mouse_sample, self.prompt_mouse);
+            self.prompt_mouse = mouse_sample;
+            self.steer.smooth(mouse_sample, now, key_steer_ms())
         } else {
+            mouse_activity = prompt_pad_activity(mouse, self.prompt_mouse);
+            self.prompt_mouse = mouse;
             self.steer
                 .smooth(merged(fallback(&keys), mouse), now, key_steer_ms())
         };
@@ -1147,6 +1426,35 @@ impl State {
         let stand_in = self
             .steer
             .smooth(merged(fallback(&keys), mouse), now, key_steer_ms());
+        #[cfg(windows)]
+        {
+            let previous_keys = self.slots[KEYBOARD]
+                .history
+                .back()
+                .and_then(|reading| match &reading.value {
+                    Value::Keys(keys) => Some(keys.as_slice()),
+                    _ => None,
+                })
+                .unwrap_or(&[]);
+            let new_key = keys.iter().any(|key| {
+                !previous_keys
+                    .iter()
+                    .any(|old| old.virtual_key == key.virtual_key)
+            });
+            let pad_activity = pads
+                .iter()
+                .zip(self.prompt_pads.iter())
+                .any(|(pad, previous)| {
+                    let Some(pad) = pad else {
+                        return false;
+                    };
+                    prompt_pad_activity(*pad, previous.unwrap_or_default())
+                });
+            self.prompt_pads = pads;
+            if (new_key || mouse_activity || pad_activity) && host::focused() {
+                super::glyphs::note_activity(new_key || mouse_activity, pad_activity);
+            }
+        }
         if one_pad {
             let pad = pads.into_iter().flatten().fold(stand_in, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
@@ -1230,6 +1538,17 @@ fn host() -> Box<dyn Source> {
 }
 
 static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(host()));
+
+fn connected_device_id(hub: &Hub, id: &[u8; 32]) -> bool {
+    let state = hub.state();
+    hub.devices
+        .iter()
+        .any(|d| state.slots[d.index].connected && (&d.info.id == id || &d.info.root_id == id))
+}
+
+pub(super) fn connected_local_device(id: &[u8; 32]) -> bool {
+    LazyLock::get(&HUB).is_some_and(|hub| connected_device_id(hub, id))
+}
 
 type This = *const Object;
 type Out = *mut *const c_void;
@@ -1540,7 +1859,10 @@ extern "system" fn unregister_callback(this: This, token: u64, timeout: u64) -> 
             return true;
         }
         state = match deadline {
-            None => hub.returned.wait(state).unwrap_or_else(PoisonError::into_inner),
+            None => hub
+                .returned
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner),
             Some(deadline) => {
                 let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                     return false;
@@ -1861,7 +2183,9 @@ mod host {
 
     /// Raw values but for a dead zone asked for ([`super::pad_deadzone`]).
     pub(super) fn convert(pad: &XINPUT_GAMEPAD) -> PadState {
-        let stick = |v: i16| super::apply_pad_deadzone((f32::from(v) / 32767.0).max(-1.0), super::pad_deadzone());
+        let stick = |v: i16| {
+            super::apply_pad_deadzone((f32::from(v) / 32767.0).max(-1.0), super::pad_deadzone())
+        };
         PadState {
             buttons: BUTTONS
                 .iter()
@@ -1881,16 +2205,12 @@ mod host {
         empty_until: [Option<Instant>; PADS],
         mouse_locked: bool,
         just_locked: bool,
-        toggle_was_down: bool,
+        capture: MouseCapture,
         anchor: (i32, i32),
         mouse_last_poll: Option<Instant>,
         mouse_look: MouseLook,
         mouse_buttons: MouseButtons,
-        /// The left button was down at the last poll (edge for autolock).
-        lmb_was_down: bool,
-        /// The click that captured the mouse: not a trigger until released.
         capture_click: bool,
-        /// The pretend mouse of `VICTORY_MOUSE_MOVE` (scripted measurements).
         #[cfg(feature = "keys")]
         script_look: ScriptLook,
     }
@@ -1920,7 +2240,12 @@ mod host {
                 let (x, y) = rest.split_once(':').unwrap_or((rest, "0"));
                 let (from, to) = at.split_once('-')?;
                 let time = |t: &str| Duration::try_from_secs_f64(t.trim().parse().ok()?).ok();
-                Some((time(from)?, time(to)?, x.trim().parse().ok()?, y.trim().parse().ok()?))
+                Some((
+                    time(from)?,
+                    time(to)?,
+                    x.trim().parse().ok()?,
+                    y.trim().parse().ok()?,
+                ))
             })
             .collect()
     }
@@ -1933,23 +2258,34 @@ mod host {
                 let epoch = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_millis());
-                tracing::info!(epoch_ms = epoch as u64, "scripted look: seconds count from here");
+                tracing::info!(
+                    epoch_ms = epoch as u64,
+                    "scripted look: seconds count from here"
+                );
                 Instant::now()
             });
             static STICK: LazyLock<Axes> =
                 LazyLock::new(|| script_axes(&std::env::var("VICTORY_STICK").unwrap_or_default()));
-            static MOVE: LazyLock<Axes> =
-                LazyLock::new(|| script_axes(&std::env::var("VICTORY_MOUSE_MOVE").unwrap_or_default()));
+            static MOVE: LazyLock<Axes> = LazyLock::new(|| {
+                script_axes(&std::env::var("VICTORY_MOUSE_MOVE").unwrap_or_default())
+            });
             if STICK.is_empty() && MOVE.is_empty() {
                 return None;
             }
             let now = Instant::now();
             let t = now.saturating_duration_since(*START);
-            let during = |axes: &Axes| axes.iter().find(|&&(from, to, _, _)| (from..to).contains(&t)).map(|&(_, _, x, y)| (x, y));
+            let during = |axes: &Axes| {
+                axes.iter()
+                    .find(|&&(from, to, _, _)| (from..to).contains(&t))
+                    .map(|&(_, _, x, y)| (x, y))
+            };
             if let Some(stick) = during(&STICK) {
                 return Some(stick);
             }
-            let dt = self.last.replace(now).map_or(POLL, |prev| now.saturating_duration_since(prev));
+            let dt = self
+                .last
+                .replace(now)
+                .map_or(POLL, |prev| now.saturating_duration_since(prev));
             let Some((vx, vy)) = during(&MOVE) else {
                 self.look.reset();
                 self.carry = (0.0, 0.0);
@@ -1960,7 +2296,15 @@ mod host {
             let fy = vy * dt.as_secs_f32() + self.carry.1;
             let (dx, dy) = (fx.trunc(), fy.trunc());
             self.carry = (fx - dx, fy - dy);
-            Some(self.look.step(dx as i32, dy as i32, dt, victory_gpu::frames_begun(), StickCurve::get(), mouse_sens(), mouse_invert_y()))
+            Some(self.look.step(
+                dx as i32,
+                dy as i32,
+                dt,
+                victory_gpu::frames_begun(),
+                StickCurve::get(),
+                mouse_sens(),
+                mouse_invert_y(),
+            ))
         }
     }
 
@@ -1971,32 +2315,29 @@ mod host {
             }
             self.mouse_locked = locked;
             CURSOR_LOCKED.store(locked, Ordering::Release);
-            // Keep the cursor inside the client area while locked. Under
-            // Wine on Wayland (XWayland) a cursor warp is only honoured
-            // reliably while the pointer is confined; without it the cursor
-            // runs into the screen edge and the camera stops turning.
-            let clip = if locked { hwnd.and_then(client_rect_screen) } else { None };
-            // SAFETY: a valid RECT or null (null frees the cursor).
-            unsafe {
-                match clip {
-                    Some((left, top, right, bottom)) => {
-                        let rect = RECT { left, top, right, bottom };
-                        ClipCursor(&rect);
-                    }
-                    None => {
-                        ClipCursor(std::ptr::null());
-                    }
-                }
+            CLIP_PENDING.store(true, Ordering::Release);
+            let clip = if locked {
+                hwnd.and_then(client_rect_screen)
+            } else {
+                None
+            };
+            if let Some((left, top, right, bottom)) = clip {
+                let rect = RECT {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                };
+                unsafe { ClipCursor(&rect) };
             }
             if let Some(hwnd) = hwnd {
-                // Prompt the window's UI thread to run WM_SETCURSOR right away
-                // so the cursor hides/reappears the instant `~`/`F2`/`Esc`/`P`
-                // is pressed, even before moving the mouse.
                 let lparam = (HTCLIENT as isize) | ((WM_MOUSEMOVE as isize) << 16);
-                // SAFETY: asynchronous post to our own process's foreground window.
-                unsafe {
-                    let _ = PostMessageW(hwnd, WM_SETCURSOR, hwnd as usize, lparam);
+                if unsafe { PostMessageW(hwnd, WM_SETCURSOR, hwnd as usize, lparam) } != 0 {
+                    return;
                 }
+            }
+            if !locked {
+                unsafe { ClipCursor(std::ptr::null()) };
             }
         }
 
@@ -2008,9 +2349,8 @@ mod host {
             self.just_locked = false;
             self.mouse_look.reset();
             self.mouse_last_poll = None;
-            self.toggle_was_down = false;
+            self.capture = MouseCapture::default();
             self.mouse_buttons.reset();
-            self.lmb_was_down = false;
             self.capture_click = false;
         }
     }
@@ -2029,7 +2369,9 @@ mod host {
                 if slot == 0 && std::env::var_os("VICTORY_KEYS").is_some() {
                     let mut pad = convert(&state.Gamepad);
                     for vk in scripted() {
-                        if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
+                        if let Some(&(_, button)) =
+                            super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk)
+                        {
                             pad.buttons |= button;
                         }
                     }
@@ -2057,7 +2399,9 @@ mod host {
             #[cfg(feature = "keys")]
             if slot == 0 {
                 for vk in scripted() {
-                    if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
+                    if let Some(&(_, button)) =
+                        super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk)
+                    {
                         pad.buttons |= button;
                     }
                 }
@@ -2119,73 +2463,51 @@ mod host {
 
         fn mouse_pad(&mut self, active: bool) -> PadState {
             if super::mouse::enabled() || !pc_kbm() || !active {
+                super::clear_pc_scroll();
                 self.disarm_mouse(foreground_window(), "stand-in inactive");
                 return PadState::default();
             }
             let Some(hwnd) = foreground_window() else {
+                super::clear_pc_scroll();
                 self.disarm_mouse(None, "focus lost");
                 return PadState::default();
             };
-
-            let key_down = |vk: i32| {
-                // SAFETY: plain async key state query.
-                unsafe { GetAsyncKeyState(vk) < 0 }
-            };
-
-            // Toggle mouse-look lock with F2 (0x71, layout-independent) or
-            // VK_OEM_3 (0xC0, `` ` `` / `~` on US layouts).
-            let toggle_down = key_down(0x71) || key_down(0xC0);
-            if toggle_down && !self.toggle_was_down {
-                let next = !self.mouse_locked;
-                self.set_mouse_locked(next, Some(hwnd));
-                self.just_locked = next;
-                self.mouse_look.reset();
-                tracing::info!(locked = next, "mouse look toggled");
-            }
-            self.toggle_was_down = toggle_down;
-
-            // Esc (0x1B) or P opens the pause menu and frees the mouse so the
-            // user is never trapped in mouse-look mode.
-            if self.mouse_locked && (key_down(0x1B) || key_down(i32::from(b'P'))) {
-                self.set_mouse_locked(false, Some(hwnd));
-                self.just_locked = false;
-                self.mouse_look.reset();
-                tracing::info!("mouse look unlocked (menu key)");
-            }
-
+            let key_down = |vk: i32| unsafe { GetAsyncKeyState(vk) < 0 };
             let Some((c_left, c_top, c_right, c_bottom)) = client_rect_screen(hwnd) else {
                 self.disarm_mouse(Some(hwnd), "client unavailable");
                 return PadState::default();
             };
             let mut pos = POINT::default();
-            // SAFETY: valid pointer to our initialized POINT.
             if unsafe { GetCursorPos(&mut pos) } == 0 {
                 self.disarm_mouse(Some(hwnd), "cursor query failed");
                 return PadState::default();
             }
-
-            // Autolock: a fresh left click inside the client area captures.
+            let menu_down = key_down(0x1B) || key_down(i32::from(b'P'));
+            let toggle_down = key_down(0x71) || key_down(0xC0);
             let lmb_down = key_down(0x01);
-            let in_client_now =
+            let in_client =
                 (c_left..c_right).contains(&pos.x) && (c_top..c_bottom).contains(&pos.y);
-            if mouse_autolock() && !self.mouse_locked && lmb_down && !self.lmb_was_down && in_client_now {
-                self.set_mouse_locked(true, Some(hwnd));
-                self.just_locked = true;
-                self.capture_click = true;
+            if let Some(locked) = self.capture.update(
+                self.mouse_locked,
+                menu_down,
+                toggle_down,
+                lmb_down,
+                mouse_autolock() && in_client,
+            ) {
+                self.set_mouse_locked(locked, Some(hwnd));
+                self.just_locked = locked;
+                self.capture_click = lmb_down;
                 self.mouse_look.reset();
-                tracing::info!("mouse look on (left click into the window; F2 / Esc toggle)");
+                tracing::info!(locked, menu_down, "mouse look capture changed");
             }
-            self.lmb_was_down = lmb_down;
             if self.capture_click && !lmb_down {
                 self.capture_click = false;
             }
-
             let now = Instant::now();
             let dt = self
                 .mouse_last_poll
                 .replace(now)
                 .map_or(POLL, |prev| now.saturating_duration_since(prev));
-
             let (right_x, right_y) = if self.mouse_locked {
                 let cx = c_left + (c_right - c_left) / 2;
                 let cy = c_top + (c_bottom - c_top) / 2;
@@ -2233,11 +2555,8 @@ mod host {
                 self.mouse_look.reset();
                 (0.0, 0.0)
             };
-
-            let in_client =
-                (c_left..c_right).contains(&pos.x) && (c_top..c_bottom).contains(&pos.y);
             let [mut lmb, rmb, mmb] = self.mouse_buttons.update(
-                [key_down(0x01), key_down(0x02), key_down(0x04)],
+                [lmb_down, key_down(0x02), key_down(0x04)],
                 self.mouse_locked || in_client,
             );
             if self.capture_click {
@@ -2249,13 +2568,21 @@ mod host {
                 ..Default::default()
             };
             if lmb {
-                pad.right_trigger = 1.0; // LMB: Shoot / Attack / Gas (RT)
+                pad.right_trigger = 1.0;
             }
             if rmb {
-                pad.left_trigger = 1.0; // RMB: Aim / Brake-Reverse (LT)
+                pad.left_trigger = 1.0;
             }
             if mmb {
-                pad.buttons |= RIGHT_STICK; // MMB: Look behind / Special (R3)
+                pad.buttons |= RIGHT_STICK;
+            }
+            if self.mouse_locked || in_client {
+                pad.buttons |= super::scroll_buttons(
+                    super::SCROLL_PULSE.load(Ordering::Acquire),
+                    super::now(),
+                );
+            } else {
+                super::clear_pc_scroll();
             }
             pad
         }
@@ -2327,7 +2654,7 @@ mod host {
     }
 
     /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    pub(super) fn focused() -> bool {
         foreground_window().is_some()
     }
 
@@ -2398,13 +2725,46 @@ mod tests {
     use victory_pe::ImportSymbol;
 
     #[test]
+    fn prompt_activity_ignores_drift_and_button_release() {
+        let idle = PadState::default();
+        let pressed = PadState { buttons: A, ..idle };
+        assert!(prompt_pad_activity(pressed, idle));
+        assert!(!prompt_pad_activity(pressed, pressed));
+        assert!(!prompt_pad_activity(idle, pressed));
+        let drift = PadState {
+            right_x: 0.12,
+            ..idle
+        };
+        assert!(!prompt_pad_activity(drift, idle));
+        let moved = PadState {
+            right_x: 0.55,
+            ..idle
+        };
+        assert!(prompt_pad_activity(moved, drift));
+        let jitter = PadState {
+            right_x: 0.58,
+            ..idle
+        };
+        assert!(!prompt_pad_activity(jitter, moved));
+        assert!(!prompt_pad_activity(idle, moved));
+    }
+
+    #[test]
     fn a_pads_dead_zone_silences_rest_offset_and_keeps_full_travel() {
         let at = |v| apply_pad_deadzone(v, 0.10);
         assert_eq!((at(1500.0 / 32767.0), at(-1500.0 / 32767.0)), (0.0, 0.0));
         assert!((at(1.0) - 1.0).abs() < 1e-6 && (at(-1.0) + 1.0).abs() < 1e-6);
         assert!(at(0.11) > 0.0 && at(0.11) < 0.02 && at(-0.11) < 0.0);
         // None asked for, or no number from 0 up to 1: raw values.
-        for text in [None, Some(""), Some("x"), Some("1"), Some("-0.1"), Some("nan"), Some("inf")] {
+        for text in [
+            None,
+            Some(""),
+            Some("x"),
+            Some("1"),
+            Some("-0.1"),
+            Some("nan"),
+            Some("inf"),
+        ] {
             assert_eq!(deadzone_of(text), 0.0, "{text:?}");
         }
         assert_eq!(deadzone_of(Some(" 0.2 ")), 0.2);
@@ -2690,7 +3050,11 @@ mod tests {
         assert_eq!(pad(hub).left_x, 1.0);
         // A pad is switched on, in any slot: its input arrives, beside the
         // keyboard's, and no device comes or goes.
-        host.lock().unwrap().pads[2] = Some(PadState { buttons: A, left_y: -0.5, ..Default::default() });
+        host.lock().unwrap().pads[2] = Some(PadState {
+            buttons: A,
+            left_y: -0.5,
+            ..Default::default()
+        });
         hub.poll();
         let p = pad(hub);
         assert_eq!((p.buttons, p.left_x, p.left_y), (A, 1.0, -0.5));
@@ -2704,6 +3068,35 @@ mod tests {
         assert_eq!(pad(hub), PadState::default());
         assert_eq!(log.lock().unwrap().len(), 1);
         assert!(!hub.state().slots[2].connected);
+    }
+
+    #[test]
+    fn local_association_tracks_connected_device_ids_and_stable_virtual_pad() {
+        let (hub, host) = fake_with(true);
+        let id = hub.devices[FALLBACK].info.id;
+        assert!(connected_device_id(hub, &id));
+        assert!(connected_device_id(
+            hub,
+            &hub.devices[KEYBOARD].info.root_id
+        ));
+        assert!(!connected_device_id(hub, &[0; 32]));
+        assert!(!connected_device_id(hub, &hub.devices[0].info.id));
+        host.lock().unwrap().pads[0] = Some(PadState::default());
+        hub.poll();
+        assert!(connected_device_id(hub, &id));
+        assert!(!connected_device_id(hub, &hub.devices[0].info.id));
+        host.lock().unwrap().pads[0] = None;
+        hub.poll();
+        assert!(connected_device_id(hub, &id));
+        let (hub, host) = fake();
+        host.lock().unwrap().pads[1] = Some(PadState::default());
+        hub.poll();
+        assert!(connected_device_id(hub, &hub.devices[1].info.id));
+        assert!(!connected_device_id(hub, &hub.devices[FALLBACK].info.id));
+        host.lock().unwrap().pads[1] = None;
+        hub.poll();
+        assert!(!connected_device_id(hub, &hub.devices[1].info.id));
+        assert!(connected_device_id(hub, &hub.devices[FALLBACK].info.id));
     }
 
     #[test]
@@ -2761,7 +3154,16 @@ mod tests {
         let mut token = 0;
         let context = (&raw const hub.object).cast_mut().cast();
         assert_eq!(
-            register(&hub.object, std::ptr::null(), GAMEPAD_KIND, 1, 0, context, Some(slow), &mut token),
+            register(
+                &hub.object,
+                std::ptr::null(),
+                GAMEPAD_KIND,
+                1,
+                0,
+                context,
+                Some(slow),
+                &mut token
+            ),
             S_OK
         );
         host.lock().unwrap().pads[1] = Some(PadState::default());
@@ -2770,7 +3172,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         let unregister = slot::<extern "system" fn(This, u64, u64) -> bool, _>(&hub.object, 0x68);
-        assert!(!unregister(&hub.object, token, 5000), "times out while it runs");
+        assert!(
+            !unregister(&hub.object, token, 5000),
+            "times out while it runs"
+        );
         let leave = std::thread::spawn(|| {
             std::thread::sleep(Duration::from_millis(50));
             LEAVE.store(true, Ordering::SeqCst);
@@ -2808,6 +3213,76 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    #[test]
+    fn mouse_capture_releases_for_menus_and_recaptures_after_close() {
+        let mut capture = MouseCapture::default();
+        assert_eq!(capture.update(true, true, false, false, true), Some(false));
+        assert_eq!(capture.update(false, false, false, false, true), None);
+        assert_eq!(capture.update(false, true, false, false, true), None);
+        assert_eq!(capture.update(false, false, false, false, true), Some(true));
+    }
+
+    #[test]
+    fn mouse_capture_autolocks_on_click_and_manual_toggle() {
+        let mut capture = MouseCapture::default();
+        assert_eq!(capture.update(false, false, false, true, true), Some(true));
+        assert_eq!(capture.update(true, false, false, true, true), None);
+        assert_eq!(capture.update(true, false, true, true, true), Some(false));
+        assert_eq!(capture.update(false, false, false, false, true), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn optics_scroll_uses_secondary_zoom_only_when_active() {
+        assert_eq!(optics_scroll_button(3, 0x81), UP);
+        assert_eq!(optics_scroll_button(3, 0x82), DOWN);
+        assert_eq!(optics_scroll_button(1, 0x82), 0);
+        assert_eq!(optics_scroll_button(4, 0x81), UP);
+        assert_eq!(optics_scroll_button(8, 0x82), DOWN);
+        assert_eq!(optics_scroll_button(0, 0x81), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn radial_scroll_staggers_notches_and_clears_on_exit() {
+        let mut queue = RadialScroll::default();
+        assert_eq!(queue.step(0, &[1, 1, 1]), Some(1));
+        assert_eq!(queue.step(80_000, &[-1]), None);
+        assert_eq!(queue.step(120_000, &[]), Some(1));
+        assert_eq!(queue.step(240_000, &[]), Some(1));
+        assert_eq!(queue.step(360_000, &[]), Some(-1));
+        queue.step(361_000, &[1, 1]);
+        queue.clear();
+        assert_eq!(queue.step(362_000, &[]), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_scroll_notches_each_get_a_press_and_release() {
+        let mut keys = ScrollKeys::default();
+        assert_eq!(keys.step(0, &[1, 1]), Some(0x81));
+        assert_eq!(keys.step(10_000, &[-1]), Some(0x81));
+        assert_eq!(keys.step(55_000, &[]), None);
+        assert_eq!(keys.step(63_000, &[]), Some(0x81));
+        assert_eq!(keys.step(118_000, &[]), None);
+        assert_eq!(keys.step(126_000, &[]), Some(0x82));
+        keys.clear();
+        assert_eq!(keys.step(127_000, &[]), None);
+    }
+
+    #[test]
+    fn pc_scroll_pulses_dpad_and_expires() {
+        assert_eq!(scroll_buttons(0, 0), 0);
+        let up = scroll_pulse(120, 10_000);
+        assert_eq!(scroll_buttons(up, 10_000), UP);
+        assert_eq!(scroll_buttons(up, 89_999), UP);
+        assert_eq!(scroll_buttons(up, 90_000), 0);
+        let down = scroll_pulse(-120, 20_000);
+        assert_eq!(scroll_buttons(down, 20_000), DOWN);
+        assert_eq!(scroll_buttons(down, 100_000), 0);
+        assert_eq!(scroll_pulse(0, 10_000), 0);
     }
 
     #[test]
@@ -2883,7 +3358,8 @@ mod tests {
             if length <= curve.deadzone {
                 return 0.0;
             }
-            curve.max_deg * ((length.min(1.0) - curve.deadzone) / (1.0 - curve.deadzone)).powf(curve.exponent)
+            curve.max_deg
+                * ((length.min(1.0) - curve.deadzone) / (1.0 - curve.deadzone)).powf(curve.exponent)
         };
         let mut look = MouseLook::default();
         // Moved before the frame begins: nothing yet.
@@ -2893,14 +3369,20 @@ mod tests {
         let (rx, ry) = look.step(0, 0, POLL, 1, curve, 1.0, false);
         assert!(rx > 0.0 && ry > 0.0, "got {rx} {ry}");
         let turned = title_turn((rx, ry));
-        assert!((turned - MouseLook::DEG_PER_PX * f32::hypot(20.0, 10.0)).abs() < 0.01, "turned {turned}");
+        assert!(
+            (turned - MouseLook::DEG_PER_PX * f32::hypot(20.0, 10.0)).abs() < 0.01,
+            "turned {turned}"
+        );
         // The stick holds for the whole frame, then rests when nothing moved.
         assert_eq!(look.step(0, 0, POLL, 1, curve, 1.0, false), (rx, ry));
         assert_eq!(look.step(0, 0, POLL, 2, curve, 1.0, false), (0.0, 0.0));
         // One pixel is past the dead zone and turns DEG_PER_PX degrees.
         look.step(1, 0, POLL, 2, curve, 1.0, false);
         let fine = look.step(0, 0, POLL, 3, curve, 1.0, false);
-        assert!(fine.0 > curve.deadzone, "1 px is in the dead zone: {fine:?}");
+        assert!(
+            fine.0 > curve.deadzone,
+            "1 px is in the dead zone: {fine:?}"
+        );
         assert!((title_turn(fine) - MouseLook::DEG_PER_PX).abs() < 0.005);
         // Linear: twice the pixels, twice the turn (below the fastest).
         look.step(10, 0, POLL, 3, curve, 1.0, false);
@@ -2914,12 +3396,18 @@ mod tests {
         for frame in 6..12 {
             total += title_turn(look.step(0, 0, POLL, frame, curve, 1.0, false));
         }
-        assert!((total - 100.0 * MouseLook::DEG_PER_PX).abs() < 0.05, "flick turned {total}");
+        assert!(
+            (total - 100.0 * MouseLook::DEG_PER_PX).abs() < 0.05,
+            "flick turned {total}"
+        );
         // Inverted Y flips the vertical axis.
         look.reset();
         look.step(0, -10, POLL, 11, curve, 1.0, true);
         let (_, ry_inv) = look.step(0, 0, POLL, 12, curve, 1.0, true);
-        assert!(ry_inv < -curve.deadzone, "invert_y should flip right_y, got {ry_inv}");
+        assert!(
+            ry_inv < -curve.deadzone,
+            "invert_y should flip right_y, got {ry_inv}"
+        );
         // No frames (loading): back to rest.
         look.step(30, 0, POLL, 12, curve, 1.0, false);
         let mut held = (1.0, 1.0);
