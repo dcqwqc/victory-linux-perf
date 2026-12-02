@@ -619,6 +619,33 @@ fn memory_map() -> u64 {
     })
 }
 
+/// Every how many memory lines the title textures are counted
+/// ([`crate::resource::census`], [`crate::resource::targets_census`]):
+/// `VICTORY_CENSUS=<n>`, 12 if unset (about a minute), `0` every line as
+/// before. A count holds the table of every title texture while it visits
+/// each of them (tens of ms with hundreds of thousands), and making a texture
+/// waits for that table: a thread of the title waited 5.8 ms on it inside a
+/// frame of 110 ms (run tl4-256). The lines between show the last count.
+fn census_every() -> u64 {
+    static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| std::env::var("VICTORY_CENSUS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(12))
+}
+
+/// The counts of title textures for this memory line ([`census_every`]):
+/// made again every so many lines, else the last ones.
+fn censuses() -> ([u64; 10], [u64; 12]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    static KEPT: Mutex<Option<([u64; 10], [u64; 12])>> = Mutex::new(None);
+    let line = LINES.fetch_add(1, Relaxed);
+    let every = census_every();
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    match *kept {
+        Some(counts) if every != 0 && !line.is_multiple_of(every) => counts,
+        _ => *kept.insert((crate::resource::census(), crate::resource::targets_census())),
+    }
+}
+
 /// Whether to print the optional one-line category summary. Off by default.
 fn memory_categories() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -825,7 +852,7 @@ fn log_memory() {
     let made: Vec<u64> = crate::host::MADE.iter().map(|m| m.load(Relaxed)).collect();
     let windows = crate::shadow::windows();
     let stagings = crate::texture::let_go();
-    let census = crate::resource::census();
+    let (census, targets) = censuses();
     let kinds: Vec<u64> = crate::resource::KINDS.iter().map(|k| k.load(Relaxed)).collect();
     let card = crate::host::host()
         .and_then(|h| h.video_memory())
@@ -888,7 +915,7 @@ fn log_memory() {
         let [textures, staging] = pool;
         tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
     }
-    let targets = crate::resource::targets_census();
+    // (`targets`: with `census`, from `censuses`.)
     tracing::info!(
         "host copies the sweep never lets go: {} the host renders to or writes {:.0} MB ({} of them placed {:.0} MB);          of them {} have title memory that is not mapped now {:.0} MB, {} were not used for 30 s and are held by no          list and no slot {:.0} MB, {} are both {:.0} MB; and {} copies of textures the title fills that the host          copied into {:.0} MB",
         targets[0],
