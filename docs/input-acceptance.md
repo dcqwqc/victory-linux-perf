@@ -21,7 +21,7 @@ This candidate combines the current rendering integration with the later context
 - Prompt-glyph Python tests: 31 passed.
 - Profile validation: 120 binding entries; all 460 named title actions are covered; 2 runtime meta-actions; 25 primary binding priorities verified.
 - Changed Rust files pass rustfmt --check; git diff --check passes.
-- The results above predate the final walk-toggle key-repeat guard; rerun the loader suite after the active gameplay session before promotion.
+- The HLE, loader, and Windows test-binary results above predate the WalkModifier implementation and its key-repeat guard. Rebuild the Windows test binaries and rerun both suites after the active gameplay session before promotion.
 
 The two filtered tests are platform-environment limitations, not passing tests. They still require verification on native Windows/NTFS.
 
