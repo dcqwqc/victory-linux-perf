@@ -61,6 +61,13 @@ pub(super) fn sensitivity() -> f32 {
     *SCALE
 }
 
+fn direct_mouse() -> bool {
+    static DIRECT: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var_os("VICTORY_MOUSE_DIRECT").is_some_and(|v| v == "1")
+    });
+    *DIRECT
+}
+
 /// Invert vertical mouse look (`VICTORY_MOUSE_INVERT_Y=1`).
 fn invert_y() -> bool {
     static INVERT: LazyLock<bool> =
@@ -103,7 +110,7 @@ impl Motion {
     /// Consumes accumulated mouse deltas once per game frame. Multiple queries
     /// within 4 ms (same game frame across RAGE camera/HUD subsystems) receive
     /// the exact same stick vector instead of draining to zero.
-    fn sample_frame(&mut self, now: Instant, sens: f32, invert: bool) -> [f32; 2] {
+    fn sample_frame(&mut self, now: Instant, sens: f32, invert: bool, direct: bool) -> [f32; 2] {
         if let Some(prev) = self.sampled
             && now.duration_since(prev) < Duration::from_millis(4)
         {
@@ -125,7 +132,7 @@ impl Motion {
         let moved = deltas[0] != 0.0 || deltas[1] != 0.0;
         if !moved {
             self.idle_frames = self.idle_frames.saturating_add(1);
-            if self.idle_frames >= 2 {
+            if direct || self.idle_frames >= 2 {
                 self.velocity = [0.0; 2];
                 self.last_stick = [0.0; 2];
                 return [0.0; 2];
@@ -139,7 +146,7 @@ impl Motion {
             // Convert integrated pixels over this frame into normalized angular velocity.
             let target_x = deltas[0] / (dt * 1050.0);
             let target_y = deltas[1] / (dt * 1050.0);
-            let blend = 0.72_f32;
+            let blend = if direct { 1.0_f32 } else { 0.72_f32 };
             self.velocity[0] += blend * (target_x - self.velocity[0]);
             self.velocity[1] += blend * (target_y - self.velocity[1]);
         }
@@ -808,7 +815,7 @@ pub(super) fn sample_for_frame(base: PadState) -> PadState {
     }
     let [right_x, right_y] = state
         .motion
-        .sample_frame(Instant::now(), sensitivity(), invert_y());
+        .sample_frame(Instant::now(), sensitivity(), invert_y(), direct_mouse());
     if native_input() {
         let in_menu = victory_loader::keyboard_events::IN_MENU.load(Relaxed);
         let in_map = victory_loader::keyboard_events::IN_MAP.load(Relaxed);
@@ -852,19 +859,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn direct_motion_responds_without_retaining_previous_direction() {
+        let t0 = Instant::now();
+        let mut m = Motion::default();
+        m.add(16.0, 0.0, t0, true);
+        let first = m.sample_frame(t0 + Duration::from_millis(40), 1.0, false, true);
+        assert!(first[0] > 0.16);
+        m.add(-2.0, 0.0, t0 + Duration::from_millis(50), true);
+        let reversed = m.sample_frame(t0 + Duration::from_millis(80), 1.0, false, true);
+        assert!(reversed[0] < -0.16);
+        assert_eq!(m.sample_frame(t0 + Duration::from_millis(120), 1.0, false, true), [0.0; 2]);
+    }
+
+    #[test]
+    fn direct_mode_preserves_same_frame_reads_and_pending_packets() {
+        let t0 = Instant::now();
+        let mut m = Motion::default();
+        m.add(8.0, -4.0, t0, true);
+        let first = m.sample_frame(t0 + Duration::from_millis(40), 1.0, false, true);
+        m.add(0.0, 8.0, t0 + Duration::from_millis(41), true);
+        assert_eq!(m.sample_frame(t0 + Duration::from_millis(42), 1.0, false, true), first);
+        let next = m.sample_frame(t0 + Duration::from_millis(80), 1.0, false, true);
+        assert!(next[1] < -0.16);
+        assert_eq!(next[0], 0.0);
+    }
+
+    #[test]
     fn frame_sync_motion_integrates_and_coalesces_same_frame_reads() {
         let t0 = Instant::now();
         let mut m = Motion::default();
         m.add(10.0, -5.0, t0, true);
         m.add(14.0, -7.0, t0 + Duration::from_millis(10), true);
-        let first = m.sample_frame(t0 + Duration::from_millis(33), 1.0, false);
+        let first = m.sample_frame(t0 + Duration::from_millis(33), 1.0, false, false);
         assert!(first[0] > 0.16 && first[1] > 0.16);
         // Same-frame query (< 4 ms later) sees identical stick deflection.
-        let same_frame = m.sample_frame(t0 + Duration::from_millis(34), 1.0, false);
+        let same_frame = m.sample_frame(t0 + Duration::from_millis(34), 1.0, false, false);
         assert_eq!(same_frame, first);
         // Stopping cleanly returns to zero after one decay bridge frame.
-        let _bridge = m.sample_frame(t0 + Duration::from_millis(66), 1.0, false);
-        let stopped = m.sample_frame(t0 + Duration::from_millis(100), 1.0, false);
+        let _bridge = m.sample_frame(t0 + Duration::from_millis(66), 1.0, false, false);
+        let stopped = m.sample_frame(t0 + Duration::from_millis(100), 1.0, false, false);
         assert_eq!(stopped, [0.0, 0.0]);
     }
 }
