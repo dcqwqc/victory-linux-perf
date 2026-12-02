@@ -7,6 +7,7 @@
 - Contextual input integration: 129a468
 - Prompt-family selection: a528aa6
 - Prompt-selection documentation: b746053
+- Walk-modifier key-repeat guard: d187562
 
 This candidate combines the current rendering integration with the later contextual keyboard, mouse, radial-scroll, controller-association, and prompt-selection work. It does not replace the ordinary key profile or enable live glyph switching.
 
