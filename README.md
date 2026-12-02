@@ -132,6 +132,13 @@ How frame times, GPU timings (RGP), GPU memory (RMV) and the kernel's GPU schedu
 - **Ray tracing** (`VICTORY_BVH_BUILDER=1`) is experimental and costly; some ray-tracing shaders hang RADV's compiler and are skipped (`warm-bad.txt`).
 - **Resolution does not buy speed** on PCIe 3.0: see [Measured](#measured).
 
+## Wine
+
+A crash in `ntdll.dll` (`RtlWakeAddressSingle`, a read near null) or a freeze
+at a random moment, minutes or hours in, is Wine's wait-on-address wake race,
+fixed in Wine by `81e52628b` (2026-10-14). `tools/wake-race.sh` tells whether
+the Wine or Proton you run on has it; if it does, use one that has that commit.
+
 ## Patches
 
 - `patches/mesa.patch`: Mesa 26.3.1 RADV: title memory mapped at the title's addresses and mirrored for the card (alias map, mirror arena, `HIDDEN`/`REVEAL` for lazy mapping), lazy L2 writeback.
