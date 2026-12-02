@@ -10092,6 +10092,8 @@ impl Meter {
             crate::descriptor::sync_line(frames);
             write_pages::line(frames);
             late_line(frames);
+            #[cfg(feature = "diagnostics")]
+            crate::resource::placed_lock_line();
             crate::queue::behind_line(frames);
             card_clock_line(frames, ms);
             upq::line(frames);
