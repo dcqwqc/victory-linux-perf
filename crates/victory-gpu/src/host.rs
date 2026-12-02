@@ -10094,6 +10094,8 @@ impl Meter {
             late_line(frames);
             #[cfg(feature = "diagnostics")]
             crate::resource::placed_lock_line();
+            #[cfg(feature = "diagnostics")]
+            crate::texture::staging_lock_line();
             crate::queue::behind_line(frames);
             card_clock_line(frames, ms);
             upq::line(frames);

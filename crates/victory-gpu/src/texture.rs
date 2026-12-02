@@ -175,6 +175,148 @@ unsafe impl Sync for Staging {}
 
 static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 
+/// The places that take [`STAGING`]'s lock, for its counters
+/// ([`staging_lock_line`]); `staging` is counted apart when it makes one.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+enum StagingSite {
+    Memory,
+    LetGoIdle,
+    Forget,
+    Unstage,
+    TrackResend,
+    StagedMemory,
+    StagedState,
+    StagedFrom,
+    IsStaged,
+    Staged,
+    StagingFound,
+    StagingMade,
+}
+
+#[cfg(feature = "diagnostics")]
+impl StagingSite {
+    const COUNT: usize = 12;
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::LetGoIdle => "let_go_idle",
+            Self::Forget => "forget",
+            Self::Unstage => "unstage",
+            Self::TrackResend => "track_resend",
+            Self::StagedMemory => "staged_memory",
+            Self::StagedState => "staged_state",
+            Self::StagedFrom => "staged_from",
+            Self::IsStaged => "is_staged",
+            Self::Staged => "staged",
+            Self::StagingFound => "staging (found)",
+            Self::StagingMade => "staging (made)",
+        }
+    }
+
+    const ALL: [Self; Self::COUNT] = [
+        Self::Memory,
+        Self::LetGoIdle,
+        Self::Forget,
+        Self::Unstage,
+        Self::TrackResend,
+        Self::StagedMemory,
+        Self::StagedState,
+        Self::StagedFrom,
+        Self::IsStaged,
+        Self::Staged,
+        Self::StagingFound,
+        Self::StagingMade,
+    ];
+}
+
+/// Per [`StagingSite`] (diagnostics): calls, µs waited for the lock, µs
+/// held, the most µs held.
+#[cfg(feature = "diagnostics")]
+static STAGING_LOCK: [[std::sync::atomic::AtomicU64; 4]; StagingSite::COUNT] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; StagingSite::COUNT];
+
+/// [`STAGING`]'s lock, held; in diagnostics builds it counts the wait and
+/// the holding for its place when it is let go.
+struct StagingTable {
+    map: std::sync::MutexGuard<'static, Option<HashMap<usize, Arc<Staging>>>>,
+    #[cfg(feature = "diagnostics")]
+    site: StagingSite,
+    #[cfg(feature = "diagnostics")]
+    got: std::time::Instant,
+}
+
+/// Takes [`STAGING`]'s lock for `site`.
+fn staging_table(site: StagingSite) -> StagingTable {
+    #[cfg(feature = "diagnostics")]
+    let asked = std::time::Instant::now();
+    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = site;
+    #[cfg(feature = "diagnostics")]
+    let got = std::time::Instant::now();
+    #[cfg(feature = "diagnostics")]
+    STAGING_LOCK[site as usize][1]
+        .fetch_add(got.duration_since(asked).as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    StagingTable {
+        map,
+        #[cfg(feature = "diagnostics")]
+        site,
+        #[cfg(feature = "diagnostics")]
+        got,
+    }
+}
+
+impl std::ops::Deref for StagingTable {
+    type Target = Option<HashMap<usize, Arc<Staging>>>;
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl std::ops::DerefMut for StagingTable {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.map
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for StagingTable {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let held = self.got.elapsed().as_micros() as u64;
+        let c = &STAGING_LOCK[self.site as usize];
+        c[0].fetch_add(1, Relaxed);
+        c[2].fetch_add(held, Relaxed);
+        c[3].fetch_max(held, Relaxed);
+    }
+}
+
+/// One line of [`STAGING_LOCK`] since the last (diagnostics): per place
+/// that took the lock, calls, ms waited, ms held and the longest hold.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn staging_lock_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut parts = Vec::new();
+    for site in StagingSite::ALL {
+        let (name, c) = (site.name(), &STAGING_LOCK[site as usize]);
+        let s: Vec<u64> = c.iter().map(|a| a.swap(0, Relaxed)).collect();
+        if s[0] > 0 {
+            parts.push(format!(
+                "{name} {} calls, waited {:.1} ms, held {:.1} ms, at most {:.2} ms",
+                s[0],
+                s[1] as f64 / 1e3,
+                s[2] as f64 / 1e3,
+                s[3] as f64 / 1e3
+            ));
+        }
+    }
+    if !parts.is_empty() {
+        tracing::info!(target: "victory_gpu::host", "staging table's lock: {}", parts.join("; "));
+    }
+}
+
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory in another format
 /// ([`alias`]): every level of every layer as each of the two formats lays
@@ -598,11 +740,7 @@ impl Drop for Staging {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 3] {
     use std::sync::atomic::Ordering::Relaxed;
-    let kept = STAGING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map_or(0, |map| map.len() as u64);
+    let kept = staging_table(StagingSite::Memory).as_ref().map_or(0, |map| map.len() as u64);
     [STAGED[0].load(Relaxed), STAGED[1].load(Relaxed), kept]
 }
 
@@ -626,7 +764,7 @@ pub(crate) fn let_go() -> [u64; 2] {
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = staging_table(StagingSite::LetGoIdle);
     let Some(map) = map.as_mut() else {
         return;
     };
@@ -734,10 +872,12 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
 
 /// The title released a resource.
 pub(crate) fn forget(resource: usize) {
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = staging_table(StagingSite::Forget);
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
     }
+    // Under the table's lock, for `staging`'s makings outside it.
+    FORGOTTEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(set) = set.as_mut() {
         set.remove(&resource);
@@ -2033,7 +2173,7 @@ impl Staging {
 /// upload from it hold it until they have run); the next upload makes one
 /// anew.
 pub(crate) fn unstage(resource: This) {
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = staging_table(StagingSite::Unstage);
     if let Some(map) = map.as_mut() {
         map.remove(&(resource as usize));
     }
@@ -2041,12 +2181,12 @@ pub(crate) fn unstage(resource: This) {
 
 /// Where a staged title texture's memory is: address and bytes.
 pub(crate) fn track_resend(resource: This) {
-    let map = STAGING.lock().unwrap_or_else(|e|e.into_inner());
+    let map = staging_table(StagingSite::TrackResend);
     if let Some(s)=map.as_ref().and_then(|m|m.get(&(resource as usize))) { s.from_recheck.store(true,std::sync::atomic::Ordering::Relaxed); }
 }
 
 pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let map = staging_table(StagingSite::StagedMemory);
     let (at, len) = map.as_ref()?.get(&(resource as usize))?.memory();
     Some((at as u64, len as u64))
 }
@@ -2153,7 +2293,7 @@ pub(crate) fn blank_print(len: u64) -> u64 {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn staged_state(resource: This) -> Option<(bool, bool)> {
     use std::sync::atomic::Ordering::Relaxed;
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let map = staging_table(StagingSite::StagedState);
     let staging = map.as_ref()?.get(&(resource as usize))?;
     Some((staging.uploaded.load(Relaxed), staging.dirty.load(Relaxed)))
 }
@@ -2161,7 +2301,7 @@ pub(crate) fn staged_state(resource: This) -> Option<(bool, bool)> {
 /// The first level a title texture's staging buffer holds; `u32::MAX`
 /// without one.
 fn staged_from(resource: This) -> u32 {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let map = staging_table(StagingSite::StagedFrom);
     map.as_ref()
         .and_then(|map| map.get(&(resource as usize)))
         .map_or(u32::MAX, |s| s.first)
@@ -2230,7 +2370,7 @@ pub(crate) fn title_span(resource: This, first: u32) -> Option<(u64, u64)> {
 }
 
 pub(crate) fn is_staged(resource: This) -> bool {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let map = staging_table(StagingSite::IsStaged);
     map.as_ref().is_some_and(|map| map.contains_key(&(resource as usize)))
 }
 
@@ -2239,7 +2379,7 @@ pub(crate) fn is_staged(resource: This) -> bool {
 /// (Whether it is mapped is asked only if `ask`; else it counts as mapped.)
 pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
     let s = {
-        let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+        let map = staging_table(StagingSite::Staged);
         map.as_ref()?.get(&(resource as usize))?.clone()
     };
     Some((s.read as u64, !ask || gpu_mapped(s.memory, s.read)))
@@ -2457,33 +2597,49 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     there
 }
 
+/// Resources released so far ([`forget`], counted under [`STAGING`]'s
+/// lock): a making in [`staging`] that saw a release since its lookup puts
+/// nothing in the table, as the address may name another resource by then.
+static FORGOTTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The staging state of a title texture, made on first use.
+///
+/// The buffer and the state are made outside [`STAGING`]'s lock: every
+/// upload of a texture picked by index makes one anew (it is let go after
+/// the upload), and made under the lock, each making held up every thread
+/// that looked one up. The resource is still read under the lock, as
+/// before: a release ([`forget`], from its drop) waits for it. Two threads
+/// may make one for the same texture at once; the second to come back to
+/// the table takes the first's and lets its own go.
 fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
     let texture = &copy.texture;
     // Asked before the table is locked: the sweep lets go of a staging
     // buffer with its texture's host side locked, in that order.
     let on_demand = crate::resource::host_tiled(resource).is_some();
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let map = map.get_or_insert_with(HashMap::new);
-    if let Some(s) = map.get(&(resource as usize))
-        && s.first <= first.max(copy.base)
-        && s.serial == copy.serial
-    {
-        return Some(s.clone());
-    }
-    let (memory, desc) = crate::resource::texture_memory(resource)?;
-    let Some(layout) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.clone())
-    else {
-        once!(
-            ?desc,
-            "texture contents without a console layout not uploaded"
-        );
-        return None;
+    let wanted = first.max(copy.base);
+    let usable = |s: &Staging| s.first <= wanted && s.serial == copy.serial;
+    let (memory, desc, layout, forgotten) = {
+        let mut table = staging_table(StagingSite::StagingFound);
+        if let Some(s) = table.get_or_insert_with(HashMap::new).get(&(resource as usize))
+            && usable(s)
+        {
+            return Some(s.clone());
+        }
+        let (memory, desc) = crate::resource::texture_memory(resource)?;
+        let Some(layout) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.clone())
+        else {
+            once!(
+                ?desc,
+                "texture contents without a console layout not uploaded"
+            );
+            return None;
+        };
+        if layout.desc.swizzle.xor() {
+            once!(?desc, "texture contents in an XOR mode not uploaded");
+            return None;
+        }
+        (memory, desc, layout, FORGOTTEN.load(std::sync::atomic::Ordering::Relaxed))
     };
-    if layout.desc.swizzle.xor() {
-        once!(?desc, "texture contents in an XOR mode not uploaded");
-        return None;
-    }
     let host = host()?;
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
@@ -2572,7 +2728,29 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
     });
-    map.insert(resource as usize, s.clone());
+    let mut table = staging_table(StagingSite::StagingMade);
+    let map = table.get_or_insert_with(HashMap::new);
+    if let Some(theirs) = map.get(&(resource as usize)) {
+        if usable(theirs) {
+            // Ours goes after the lock (its buffer back to the pool, or
+            // released).
+            let theirs = theirs.clone();
+            drop(table);
+            return Some(theirs);
+        }
+        if theirs.serial > copy.serial {
+            // A newer host copy's state stays; ours serves this upload.
+            drop(table);
+            return Some(s);
+        }
+    }
+    if FORGOTTEN.load(std::sync::atomic::Ordering::Relaxed) != forgotten {
+        drop(table);
+        return Some(s);
+    }
+    let old = map.insert(resource as usize, s.clone());
+    drop(table);
+    drop(old);
     Some(s)
 }
 
