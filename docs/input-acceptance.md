@@ -17,8 +17,10 @@ This candidate combines the current rendering integration with the later context
   - modules::net::tests::only_loopback_is_reachable: the available Wine ws2_32.dll does not expose WSAConnectByList.
   - modules::xgamesave::tests::a_kept_blob_past_the_link_limit_is_copied: this test requires Windows NTFS hard-link-limit semantics; the available Linux NTFS driver does not enforce the same limit.
 - victory-loader: 80 passed, 0 failed.
+- Prompt-glyph Python tests: 31 passed.
 - Profile validation: 120 binding entries; all 460 named title actions are covered; 2 runtime meta-actions; 25 primary binding priorities verified.
 - Changed Rust files pass rustfmt --check; git diff --check passes.
+- The results above predate the final walk-toggle key-repeat guard; rerun the loader suite after the active gameplay session before promotion.
 
 The two filtered tests are platform-environment limitations, not passing tests. They still require verification on native Windows/NTFS.
 
@@ -36,7 +38,7 @@ Prompt movies remain cached for the process lifetime. This is initial family sel
 
 ## Runtime acceptance still required
 
-The candidate has not been installed or deployed. Tachibana currently has an active GTA runtime, so it must not be hot-swapped or restarted during gameplay.
+The full victory executable has not yet been rebuilt from this final branch, and the candidate has not been installed or deployed. Tachibana currently has an active GTA runtime, so it must not be hot-swapped or restarted during gameplay.
 
 After the active session exits, build the full victory executable from this branch, deploy it through the normal isolated test path, then verify:
 

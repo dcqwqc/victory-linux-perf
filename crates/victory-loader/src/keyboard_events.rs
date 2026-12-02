@@ -321,6 +321,7 @@ pub static IN_VEHICLE: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 #[derive(Default)]
 struct WalkModifier {
     toggled: bool,
+    pressed: Vec<u32>,
     held: Vec<u32>,
 }
 
@@ -330,19 +331,22 @@ impl WalkModifier {
     }
 
     fn press(&mut self, key: u32, action: u32) -> bool {
+        if self.pressed.contains(&key) {
+            return true;
+        }
         match action {
             WALK_TOGGLE => self.toggled = !self.toggled,
-            WALK_HOLD => {
-                if !self.held.contains(&key) {
-                    self.held.push(key);
-                }
-            }
+            WALK_HOLD => self.held.push(key),
             _ => return false,
         }
+        self.pressed.push(key);
         true
     }
 
     fn release(&mut self, key: u32) -> bool {
+        if let Some(index) = self.pressed.iter().position(|&pressed| pressed == key) {
+            self.pressed.swap_remove(index);
+        }
         if let Some(index) = self.held.iter().position(|&held| held == key) {
             self.held.swap_remove(index);
             true
@@ -353,12 +357,14 @@ impl WalkModifier {
 
     fn clear(&mut self) {
         self.toggled = false;
+        self.pressed.clear();
         self.held.clear();
     }
 }
 
 static WALKING: std::sync::Mutex<WalkModifier> = std::sync::Mutex::new(WalkModifier {
     toggled: false,
+    pressed: Vec::new(),
     held: Vec::new(),
 });
 
@@ -1184,12 +1190,14 @@ unsafe fn translate(me: &Relay, e: &Event) -> bool {
                 IN_WHEEL.store(false, Ordering::Relaxed);
             }
         }
-        let walk_released = WALKING
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .release(key);
+        let walk_changed = {
+            let mut walk = WALKING.lock().unwrap_or_else(|p| p.into_inner());
+            let was_active = walk.active();
+            walk.release(key);
+            was_active != walk.active()
+        };
         apply_release(&mut held, key, send);
-        if walk_released {
+        if walk_changed {
             for src in [0x3010u32, 0x3011] {
                 let value = axis_value(&held, src);
                 if value.abs() > 1e-4 {
@@ -1209,24 +1217,26 @@ unsafe fn translate(me: &Relay, e: &Event) -> bool {
             return false;
         }
     }
-    if e.kind == 7
-        && !in_menu
-        && !in_veh
-        && !held.iter().any(|h| h.key == key)
-        && actions.first().is_some_and(|&action| {
-            WALKING
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .press(key, action)
-        })
-    {
-        for src in [0x3010u32, 0x3011] {
-            let value = axis_value(&held, src);
-            if value.abs() > 1e-4 {
-                send(src, 3, value);
+    if e.kind == 7 && !in_menu && !in_veh && !held.iter().any(|h| h.key == key) {
+        if let Some(action) = actions.first().copied() {
+            let (handled, changed) = {
+                let mut walk = WALKING.lock().unwrap_or_else(|p| p.into_inner());
+                let was_active = walk.active();
+                let handled = walk.press(key, action);
+                (handled, was_active != walk.active())
+            };
+            if handled {
+                if changed {
+                    for src in [0x3010u32, 0x3011] {
+                        let value = axis_value(&held, src);
+                        if value.abs() > 1e-4 {
+                            send(src, 3, value);
+                        }
+                    }
+                }
+                return false;
             }
         }
-        return false;
     }
     match e.kind {
         7 => {
@@ -1768,6 +1778,21 @@ H@foot = INPUT_PICKUP
         apply_release(&mut held, key, &mut emit);
         assert!(held.is_empty());
         assert_eq!(events, vec![(0x3011, 3, -1.0), (0x3011, 3, 0.0)]);
+    }
+
+    #[test]
+    fn walk_toggle_ignores_key_repeat_and_toggles_after_release() {
+        let mut walk = WalkModifier::default();
+        assert!(walk.press(b'N' as u32, WALK_TOGGLE));
+        assert!(walk.active());
+        assert!(walk.press(b'N' as u32, WALK_TOGGLE));
+        assert!(walk.active());
+        assert!(!walk.release(b'N' as u32));
+        assert!(walk.active());
+        assert!(walk.press(b'N' as u32, WALK_TOGGLE));
+        assert!(!walk.active());
+        assert!(!walk.release(b'N' as u32));
+        assert!(!walk.active());
     }
 
     #[test]
