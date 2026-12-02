@@ -1832,6 +1832,13 @@ mod host {
 
     use super::*;
 
+    pub(super) fn prompt_pad_connected() -> bool {
+        (0..PADS).any(|slot| {
+            let mut state = XINPUT_STATE::default();
+            unsafe { XInputGetState(slot as u32, &mut state) == 0 }
+        })
+    }
+
     /// Asking XInput about an empty slot is slow; look again this often.
     const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
 
