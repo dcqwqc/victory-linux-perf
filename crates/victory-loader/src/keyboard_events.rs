@@ -165,6 +165,8 @@ pub static IN_WHEEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// The player is in a vehicle (used for smooth steering ramp and context re-translation).
 pub static IN_VEHICLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+static OPTICS_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// On-foot walk modifier (scales LX/LY to [`WALK_SCALE`]; auto-clears in menus/vehicles).
 static WALKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -263,9 +265,15 @@ fn find_action(base: usize, id: u32, cached: &mut usize) -> usize {
     let count = read32(base + ACTION_COUNT) as usize;
     let array = read(base + ACTION_ARRAY);
     if count == 0 || array == 0 {
+        *cached = 0;
         return 0;
     }
-    if *cached == 0 || read32(*cached + 0x128) != id {
+    let end = array.saturating_add(count.saturating_mul(0x160));
+    if *cached < array
+        || *cached >= end
+        || (*cached - array) % 0x160 != 0
+        || read32(*cached + 0x128) != id
+    {
         *cached = (0..count).map(|i| array + i * 0x160).find(|&a| read32(a + 0x128) == id).unwrap_or(0);
     }
     *cached
@@ -273,6 +281,26 @@ fn find_action(base: usize, id: u32, cached: &mut usize) -> usize {
 
 fn action_active(action: usize) -> bool {
     action != 0 && unsafe { std::ptr::read_volatile((action + 0x158) as *const u32) } & 2 != 0
+}
+
+const LOOK_LR: u32 = joaat("INPUT_LOOK_LR");
+const LOOK_UD: u32 = joaat("INPUT_LOOK_UD");
+
+#[derive(Default)]
+struct OpticsActions {
+    look: [usize; 2],
+}
+
+impl OpticsActions {
+    fn active(&mut self, base: usize) -> bool {
+        action_active(find_action(base, LOOK_LR, &mut self.look[0]))
+            && action_active(find_action(base, LOOK_UD, &mut self.look[1]))
+    }
+}
+
+fn classify_context(play: bool, map: bool, radial: bool, held: bool, optics: bool) -> (bool, bool) {
+    let wheel = !map && (radial || held);
+    (map || (!play && !wheel && !optics), wheel)
 }
 
 /// Keeps [`IN_MENU`], [`IN_MAP`], [`IN_WHEEL`], and [`IN_VEHICLE`] current, drives smooth vehicle
@@ -285,6 +313,7 @@ fn watch_menus(base: usize) {
     let mut rad_next_ptr = 0usize;
     let mut rad_prev_ptr = 0usize;
     let mut rad_tab_ptr = 0usize;
+    let mut optics_actions = OpticsActions::default();
     let mut was_veh = false;
     loop {
         let ramp_running = STEER_RAMP.lock().unwrap_or_else(|p| p.into_inner()).active;
@@ -302,23 +331,25 @@ fn watch_menus(base: usize) {
         if play == 0 {
             continue;
         }
-        let menu = !action_active(play);
+        let playing = action_active(play);
         let map_move = find_action(base, MAP_MOVE_ACTION, &mut map_move_ptr);
         let map_acc = find_action(base, MAP_ACCEPT_ACTION, &mut map_acc_ptr);
-        let map = menu && (action_active(map_move) || action_active(map_acc));
+        let map = !playing && (action_active(map_move) || action_active(map_acc));
+        let radial = action_active(find_action(base, RADIAL_SLOT_NEXT, &mut rad_next_ptr))
+            || action_active(find_action(base, RADIAL_SLOT_PREV, &mut rad_prev_ptr))
+            || action_active(find_action(base, SELECT_NEXT_WHEEL, &mut rad_tab_ptr));
+        let optics = !map && !playing && optics_actions.active(base);
+        let (menu, wheel) = classify_context(playing, map, radial, wheel_hold_active(now), optics);
         let veh = !menu && action_active(find_action(base, VEH_ACCEL_ACTION, &mut veh_ptr));
-        let wheel = (!menu
-            && (action_active(find_action(base, RADIAL_SLOT_NEXT, &mut rad_next_ptr))
-                || action_active(find_action(base, RADIAL_SLOT_PREV, &mut rad_prev_ptr))
-                || action_active(find_action(base, SELECT_NEXT_WHEEL, &mut rad_tab_ptr))))
-            || (!map && wheel_hold_active(now));
+        let optics = optics && !wheel && !veh;
+        let optics_changed = OPTICS_ACTIVE.swap(optics, Ordering::Relaxed) != optics;
 
         let menu_changed = IN_MENU.swap(menu, Ordering::Relaxed) != menu;
         let map_changed = IN_MAP.swap(map, Ordering::Relaxed) != map;
         let wheel_changed = IN_WHEEL.swap(wheel, Ordering::Relaxed) != wheel;
         IN_VEHICLE.store(veh, Ordering::Relaxed);
-        if menu_changed || map_changed || wheel_changed {
-            tracing::info!(target: "keyboard_events", menu, map, wheel, veh, "input context changed");
+        if menu_changed || map_changed || wheel_changed || optics_changed {
+            tracing::info!(target: "keyboard_events", menu, map, wheel, veh, optics, "input context changed");
         }
         if menu_changed {
             WALKING.store(false, Ordering::Relaxed);
@@ -667,17 +698,17 @@ unsafe fn translate(me: &Relay, e: &Event) {
         }
     };
     let base = IMAGE.load(Ordering::Relaxed);
-    // SAFETY (both): the title's action array and its objects, read only.
-    let read32 = |at: usize| unsafe { std::ptr::read_volatile(at as *const u32) };
-    let read = |at: usize| unsafe { std::ptr::read_volatile(at as *const usize) };
-    let in_menu = {
-        let count = read32(base + ACTION_COUNT) as usize;
-        let array = read(base + ACTION_ARRAY);
-        (0..count)
-            .map(|i| array + i * 0x160)
-            .find(|&a| read32(a + 0x128) == PLAY_ACTION)
-            .is_some_and(|a| read32(a + 0x158) & 2 == 0)
-    };
+    if base == 0 {
+        return;
+    }
+    let playing = action_active(find_action(base, PLAY_ACTION, &mut 0));
+    let map = !playing && (action_active(find_action(base, MAP_MOVE_ACTION, &mut 0))
+        || action_active(find_action(base, MAP_ACCEPT_ACTION, &mut 0)));
+    let radial = action_active(find_action(base, RADIAL_SLOT_NEXT, &mut 0))
+        || action_active(find_action(base, RADIAL_SLOT_PREV, &mut 0))
+        || action_active(find_action(base, SELECT_NEXT_WHEEL, &mut 0));
+    let optics = !playing && !map && OpticsActions::default().active(base);
+    let (in_menu, _) = classify_context(playing, map, radial, wheel_hold_active(std::time::Instant::now()), optics);
     // In play only the play actions; in a menu the menu actions first.
     let actions: Vec<u32> = if in_menu { menu.iter().chain(play.iter()).copied().collect() } else { play };
     let in_veh = !in_menu && IN_VEHICLE.load(Ordering::Relaxed);
@@ -1122,6 +1153,20 @@ pub fn start(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optical_camera_is_not_a_menu_when_walking_is_disabled() {
+        assert_eq!(classify_context(false, false, false, false, true), (false, false));
+        assert_eq!(classify_context(false, false, false, false, false), (true, false));
+        assert_eq!(classify_context(true, false, false, false, false), (false, false));
+    }
+
+    #[test]
+    fn map_and_radial_contexts_take_precedence_over_optical_look() {
+        assert_eq!(classify_context(false, true, true, true, true), (true, false));
+        assert_eq!(classify_context(false, false, true, false, true), (false, true));
+        assert_eq!(classify_context(false, false, false, true, true), (false, true));
+    }
 
     /// Ids read from the title's action table (bindings dump 2026-11-27).
     #[test]
