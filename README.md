@@ -98,6 +98,7 @@ Put them in `run.conf` or on the command line (`./run.sh play KEY=VAL`, `./play.
 | `VICTORY_STAND_IN_REMAKE` | auto | stand-in views made anew, not copied (auto: where the host's views are 64 bytes) |
 | `VICTORY_TITLE_WATCHDOG` | off | `1`: the title's hang handlers (a cross-queue wait's and its heartbeat watchdog) stop the run as on the console |
 | `VICTORY_SKIP_BINK` | off | `1`: skip the title's movies that play once (logos, intro); `all`: the looping menu backgrounds too (they stay dark) |
+| `VICTORY_SKIP_INTRO` | off | `1`: skip only the intro movie, straight to the menu; the other movies play |
 | `VICTORY_QUAD_GUARD` | off | `1`: pixel quad reads (DPP) take only from lanes that ran the block; `2`: pixel `ds_swizzle` quad reads too. Glass drawn by one pixel shader otherwise shows coloured blocks (re-run `./run.sh shaders`) |
 | `VICTORY_KILL_CONTINUE` | off | `1`: a pixel the title kills runs on as a quad helper (a demote, not discard and return), so later 2x2 quad reads see its values. Frosted windows otherwise blink with grey lines and dot grids. Changes every pixel program with a kill (they are translated again) |
 | `VICTORY_GLASS_DITHER_OFF` | off | `1`: the house window glass program takes one light-grid cell for every pixel (its 32-lane dither breaks on 64-lane waves: stripes that blink every other frame); the console's per-pixel dither is lost |
