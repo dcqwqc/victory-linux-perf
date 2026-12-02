@@ -101,6 +101,7 @@ pub mod shadow_mask;
 pub mod ray_probe;
 pub mod loop_cap;
 pub mod write_pages;
+pub mod glass_dither;
 mod threading;
 #[cfg(windows)]
 pub mod validator;
@@ -831,6 +832,7 @@ fn emit_program(
         }
         _ => 0,
     };
+    glass_dither::set(glass_dither::applies_to(c.bytes));
     let l = lower::lower_with_exits(
         &lower::Parts {
             native,

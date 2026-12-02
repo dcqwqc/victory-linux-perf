@@ -6362,6 +6362,13 @@ impl<'a> Lower<'a> {
         if ordered && r.is_ok() {
             self.memory_fence();
         }
+        if r.is_ok()
+            && self.s.pixel
+            && inst.machine.offset as u32 == super::glass_dither::AT
+            && super::glass_dither::current()
+        {
+            self.pin_const(inst, b, i, 0);
+        }
         match r {
             Ok(()) => Ok(()),
             Err(why) if effect => Err(unsupported(offset, why)),
@@ -6374,6 +6381,39 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// Every vector register `inst` writes becomes `bits` where the lane ran it.
+    /// The value is computed from the result (`x & 0 | bits`), not a constant:
+    /// with a constant here the host refused the glass pipeline (2026-12-02).
+    fn pin_const(&mut self, inst: &Inst, b: usize, i: usize, bits: u32) {
+        let guard = match self.x.st.guards[b][i] {
+            None => None,
+            Some(g) => self.boolean(g, self.cur).ok(),
+        };
+        let wrote: Vec<Value> = inst
+            .writes
+            .iter()
+            .filter_map(|&(r, v)| matches!(r, Reg::V(_)).then_some(v))
+            .collect();
+        for value in wrote {
+            let Ok(x) = self.i32_of(value) else {
+                continue;
+            };
+            let c = self.cur;
+            let zero = self.s.m.i32(0);
+            let k = self.s.m.bin(c, Bin::And, x, zero);
+            let k = if bits == 0 {
+                k
+            } else {
+                let b2 = self.s.m.i32(bits);
+                self.s.m.bin(c, Bin::Or, k, b2)
+            };
+            let y = match guard {
+                Some(g) => self.s.m.select(c, g, k, x),
+                None => k,
+            };
+            self.vals.insert(value, Val::I32(y));
+        }
+    }
     /// Writes to buffers made before are seen, by every group, before those made after.
     fn memory_fence(&mut self) {
         let (mode, void) = (self.s.m.i32(2), self.s.t.void);
