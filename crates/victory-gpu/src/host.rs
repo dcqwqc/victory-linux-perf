@@ -2479,6 +2479,9 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// The prefix of the append-only by-address copies already refreshed
+    /// with their directory since the last write to title memory.
+    address_copies: Option<usize>,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -2538,10 +2541,21 @@ impl Deferred {
         self.uploads.push(buffer);
     }
 
+    fn refresh(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        if self.refreshed.insert(key) {
+            // Title memory in place is read by the card where it is.
+            if shadow.in_place() {
+                crate::um::lazy::want(address, len);
+            }
+            self.copies.push(Step::Refresh(shadow.clone(), address, len));
+        }
+    }
     /// The steps recorded last write title memory: what was brought up to
     /// date before them is not any more.
     fn title_written(&mut self) {
         self.refreshed.clear();
+        self.address_copies = None;
         self.gpu_written.clear();
         self.filled.clear();
     }
@@ -7712,17 +7726,28 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        self.deferred().refresh(shadow, address, len);
+    }
+
+    /// Schedules the directory and any new by-address copies in the same
+    /// order as individual refreshes. The directory and existing entries
+    /// stay the same as the by-address table grows.
+    pub(crate) fn refresh_address_copies(
+        &self,
+        directory: &std::sync::Arc<crate::shadow::Shadow>,
+        copies: &[std::sync::Arc<crate::shadow::Shadow>],
+    ) {
         let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.refreshed.insert(key) {
-            // Title memory in place is read by the card where it is.
-            if shadow.in_place() {
-                crate::um::lazy::want(address, len);
-            }
-            deferred
-                .copies
-                .push(Step::Refresh(shadow.clone(), address, len));
+        let first = deferred.address_copies.unwrap_or(0);
+        if deferred.address_copies.is_none() {
+            let (start, len) = directory.span();
+            deferred.refresh(directory, start as usize, len as usize);
         }
+        for shadow in &copies[first..] {
+            let (start, len) = shadow.span();
+            deferred.refresh(shadow, start as usize, len as usize);
+        }
+        deferred.address_copies = Some(copies.len());
     }
 
     /// Shaders of the list write `[address, address + len)` of a buffer's
