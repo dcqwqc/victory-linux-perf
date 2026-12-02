@@ -100,6 +100,13 @@ if [ ! -f /proc/self/fd/1 ]; then
 fi
 echo "Runtime: ${PROTON_DIR:-$WINE_BIN} | Binary: $exe"
 cd "$root"
+# The title's audio threads at real-time priority while it plays: on a CPU the
+# title and we saturate, its mixer waited over 100 ms a second for a core and
+# the sound crackled with every frame dip (tools/audio-rt.py; VICTORY_AUDIO_RT=0
+# leaves them as they are).
+if [ "$mode" = play ] && [ "${VICTORY_AUDIO_RT:-1}" != 0 ] && command -v python3 >/dev/null; then
+  python3 -I "$root/tools/audio-rt.py" "$state/run" "um-$mode-$$.scope" </dev/null &
+fi
 case "$mode" in
   shaders) args=(shaders "$(win "$GAME/shaders.rpf")");;
   warm) args=(warm --used);;
