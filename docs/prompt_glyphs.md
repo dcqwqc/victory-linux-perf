@@ -5,9 +5,8 @@ PlayStation-style vector icons. The game archive is never modified. The
 generators preserve the original movie's class table, exports and ActionScript.
 Generated movies contain game-derived data and must never be published.
 
-Set VICTORY_PROMPTS=auto, pc, ps or xbox before launching. The standard Linux
-run script defaults to auto. The executable itself defaults to xbox unless
-explicitly configured. Auto selects PC when XInput has no connected pad, Xbox
+Set VICTORY_PROMPTS=auto, pc, ps or xbox before launching. The Linux launcher and executable default to Xbox.
+Set the mode explicitly to opt in to replacement prompts. Auto selects PC when XInput has no connected pad, Xbox
 for a connected pad, or PlayStation for a connected pad with
 VICTORY_PROMPT_PAD=ps. On Linux the launcher sets this hint automatically when
 exactly one joystick reports Sony vendor ID 054c. XInput does not expose the
