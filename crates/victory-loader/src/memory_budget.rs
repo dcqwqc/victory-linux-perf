@@ -22,6 +22,24 @@ pub(crate) const TILE_HEAP: Site = Site {
     bytes: &[0x49, 0xbb, 0x00, 0x00, 0xc0, 0x85, 0x01, 0x00, 0x00, 0x00],
 };
 
+/// `cmovne r11, r9`: on Series S the heap size becomes Series S's own
+/// (`mov r9d, 0xf8900000` just before: 3,977 MiB) instead of the one above.
+pub(crate) const SERIES_S_OWN: Site = Site {
+    at: 0x24796e2,
+    what: "Series S takes its own TileHeap size",
+    bytes: &[0x4d, 0x0f, 0x45, 0xd9],
+};
+
+/// `VICTORY_TILE_HEAP_S=1`: Series S asks for the Series X heap size too
+/// (6,236 MiB, or what `VICTORY_TILE_HEAP_MB` makes of it) instead of its
+/// own 3,977 MiB: 2.2 GiB more pinned RAM for a larger streaming cache. An
+/// experiment: the title remaps the heap's pages and streams textures again
+/// as the camera turns, some 6,000 pages and 7,000 uploads a second on
+/// Series S, a third fewer remaps on Series X.
+pub fn series_s_takes_x() -> bool {
+    std::env::var_os("VICTORY_TILE_HEAP_S").is_some_and(|v| v == "1")
+}
+
 /// The title's own Series X size, in MiB.
 pub const SERIES_X_TILE_HEAP_MB: u64 = 6236;
 
@@ -59,6 +77,12 @@ pub(crate) fn tile_heap_code(mb: u64) -> Vec<u8> {
 /// code yet.
 #[cfg(windows)]
 pub unsafe fn apply_asked(base: usize, size: usize) {
+    if series_s_takes_x() {
+        // SAFETY: the caller's promise. (A four-byte no-op in its place.)
+        let done = unsafe { crate::resolution::write(base, size, &SERIES_S_OWN, &[0x0f, 0x1f, 0x40, 0x00]) };
+        tracing::info!(site = %format!("{:#x}", SERIES_S_OWN.at), ?done, "memory budget: Series S asks for the Series X TileHeap size");
+        println!("memory budget: {} left out at title+{:#x}: {done:?}", SERIES_S_OWN.what, SERIES_S_OWN.at);
+    }
     let Some(mb) = asked_tile_heap_mb() else {
         return;
     };

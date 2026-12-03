@@ -125,6 +125,8 @@ Put them in `run.conf` or on the command line (`./run.sh play KEY=VAL`, `./play.
 | `VICTORY_LATE_FENCE` | off | `1`: a queue's wait on a fence whose signal is already in the line of flights is met at once; its work goes to the card behind that signal instead of the sending thread waiting for the card to drain |
 | `VICTORY_LINE_PRIORITY` | off | A Windows thread priority (`1`, `2`, `15`) for the threads between the title and the card: the one that sends lists, the one that waits for late flights and the one that tells the title a fence was reached. No gain measured on the camera sweep at `2` |
 | `VICTORY_PRELUDE_THREADS` | off | e.g. `4` (up to 8): a submission's texture uploads are recorded by that many threads when there are 128 or more of them, instead of by the submitting thread alone while the card waits. A camera turn brings some hundreds at once. Camera sweep, same build: 41.4 / 42.3 ms a frame (99th percentile 83 / 86) with `4` against 45.9 / 47.2 (98) without |
+| `VICTORY_TILE_HEAP_MB` | unset | Series X: the size of the streaming heap the title asks for at start, in MiB (1024 to 6236, its own); 3977 is Series S's, for less pinned RAM (from VIctory-xmem, Simo) |
+| `VICTORY_TILE_HEAP_S` | off | `1`: Series S asks for the Series X streaming heap (6,236 MiB, or what `VICTORY_TILE_HEAP_MB` makes of it) instead of its own 3,977 MiB: 2.2 GiB more pinned RAM for a larger streaming cache. Camera sweep, same build: a quarter fewer page remaps (676,000 against 890,000 a run), 43.3 / 43.7 ms a frame against 45.6; texture uploads unchanged |
 
 The switches of the shared memory are in [docs/unified-memory.md](docs/unified-memory.md#switches).
 
