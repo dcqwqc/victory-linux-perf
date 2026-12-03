@@ -557,38 +557,88 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
-/// Once a second, before a submission starts: lets go of what nothing
-/// names any more (copies of windows of title memory, staging buffers,
-/// host copies of textures the title fills).
-/// `VICTORY_SWEEP=0` keeps everything, as before.
-fn sweep() {
+/// Before a submission starts: lets go of what nothing names any more
+/// (copies of windows of title memory, staging buffers, host copies of
+/// textures the title fills), a step at a time ([`sweep_steps`]; `all`:
+/// every step due at once). `VICTORY_SWEEP=0` keeps everything, as before.
+fn sweep(all: bool) {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
-    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    sweep_steps(all);
+}
+
+/// The sweep's steps, each once a second. Taken together they held the
+/// submitting thread 25-47 ms at once in a busy scene (a timeline of the
+/// dec3 build, a frame of that every second); one at a time, a fifth of a
+/// second apart, a frame waits for one step at most. `all`: every step
+/// that is due at once (after a drain made for them, `VICTORY_SWEEP_SETTLE=1`).
+fn sweep_steps(all: bool) {
+    const STEPS: usize = 5;
+    const NAMES: [&str; STEPS] = [
+        "sweep: the pools' room",
+        "sweep: the pipeline library",
+        "sweep: host copies of windows",
+        "sweep: staging buffers of textures",
+        "sweep: host copies of textures",
+    ];
+    static LAST: [std::sync::atomic::AtomicU64; STEPS] =
+        [const { std::sync::atomic::AtomicU64::new(0) }; STEPS];
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static STEP_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
-    let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
-        || LAST
+    let spaced = 1000 / STEPS as u64;
+    for _ in 0..STEPS {
+        let step = NEXT.load(Ordering::Relaxed) % STEPS;
+        let last = LAST[step].load(Ordering::Relaxed);
+        // Each step once a second, and (unless `all`) one step per a fifth
+        // of a second, so that two never fall on one submission.
+        if now < last + 1000 || (!all && now < STEP_AT.load(Ordering::Relaxed) + spaced) {
+            return;
+        }
+        if LAST[step]
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
-    {
-        return;
+        {
+            return;
+        }
+        NEXT.store(step + 1, Ordering::Relaxed);
+        STEP_AT.store(now, Ordering::Relaxed);
+        let began = crate::clock::Instant::now();
+        let _span = crate::timeline::span(NAMES[step]);
+        match step {
+            0 => {
+                #[cfg(feature = "diagnostics")]
+                crate::book::check();
+                crate::residency::refresh();
+                if crate::residency::pressured() {
+                    trim_spare_chunks();
+                }
+                crate::pool::room(host().and_then(|h| h.video_memory()));
+            }
+            1 => crate::pipeline::trim_library(),
+            2 => crate::shadow::let_go_idle(),
+            3 => crate::texture::let_go_idle(),
+            _ => crate::resource::let_go_idle(),
+        }
+        sweep_step_timed(NAMES[step], began.elapsed());
+        if !all {
+            return;
+        }
     }
-    #[cfg(feature = "diagnostics")]
-    crate::book::check();
-    crate::residency::refresh();
-    if crate::residency::pressured() {
-        trim_spare_chunks();
+}
+
+/// A sweep step of 5 ms or more gets a line (at most 1,000 of them), to
+/// find which one holds the submitting thread.
+fn sweep_step_timed(name: &str, took: std::time::Duration) {
+    static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let ms = took.as_secs_f64() * 1000.0;
+    if ms >= 5.0 && TOLD.fetch_add(1, Ordering::Relaxed) < 1000 {
+        tracing::info!(step = name, ms = format_args!("{ms:.2}"), "a long sweep step");
     }
-    crate::pool::room(host().and_then(|h| h.video_memory()));
-    crate::pipeline::trim_library();
-    crate::shadow::let_go_idle();
-    crate::texture::let_go_idle();
-    crate::resource::let_go_idle();
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -6189,13 +6239,14 @@ impl Host {
                 upcheck::at_rest(self);
             }
             crate::um::check(self);
-            sweep();
+            sweep(false);
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: the sweep runs with flights in the
             // air, and the checks that want rest wait for a moment that has
-            // it (with `VICTORY_SWEEP_SETTLE=1` one is made for them).
+            // it (with `VICTORY_SWEEP_SETTLE=1` one is made for them, and
+            // every step due runs at once).
             if sweep_settles() {
                 self.settle(&mut submitted, WHY_SYNC);
                 if upcheck::on() {
@@ -6203,7 +6254,7 @@ impl Host {
                 }
                 crate::um::check(self);
             }
-            sweep();
+            sweep(sweep_settles());
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
         let behind = late && flying();
