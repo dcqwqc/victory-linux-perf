@@ -1,0 +1,29 @@
+// dep-trace.bt PID: which fence a graphics job of the game waits for before the kernel's scheduler lets it run.
+// By the ring that fence belongs to (and who queued that job): jobs held, ms held; split by ring empty at queue or not.
+tracepoint:gpu_scheduler:drm_sched_job_queue {
+  @ring[args.fence_context] = str(args.name); @ring[args.fence_context + 1] = str(args.name);
+  @by[args.fence_context] = comm; @by[args.fence_context + 1] = comm;
+  if (pid == $1 && strncmp(str(args.name), "gfx", 3) == 0) {
+    @mine[args.fence_context, args.fence_seqno] = nsecs; @empty[args.fence_context, args.fence_seqno] = args.job_count + args.hw_job_count == 0;
+    @jobs[args.job_count + args.hw_job_count == 0] = count();
+  }
+}
+tracepoint:gpu_scheduler:drm_sched_job_unschedulable /@mine[args.fence_context, args.fence_seqno]/ {
+  $k = (args.fence_context, args.fence_seqno);
+  if (!@u[$k]) { @u[$k] = nsecs; }
+  @held_since[$k] = nsecs; @dep_ring[$k] = @ring[args.ctx]; @dep_by[$k] = @by[args.ctx];
+  @held_times[@empty[$k], @ring[args.ctx], @by[args.ctx]] = count();
+}
+tracepoint:gpu_scheduler:drm_sched_job_run /@mine[args.fence_context, args.fence_seqno]/ {
+  $k = (args.fence_context, args.fence_seqno);
+  if (@u[$k]) {
+    @held_jobs[@empty[$k]] = count();
+    @held_us_total[@empty[$k]] = sum((nsecs - @u[$k]) / 1000);
+    @held_us_by_last_dep[@empty[$k], @dep_ring[$k], @dep_by[$k]] = sum((nsecs - @held_since[$k]) / 1000);
+    @held_us[@empty[$k]] = hist((nsecs - @u[$k]) / 1000);
+    delete(@u[$k]); delete(@held_since[$k]); delete(@dep_ring[$k]); delete(@dep_by[$k]);
+  }
+  @queue_to_run_us_total[@empty[$k]] = sum((nsecs - @mine[$k]) / 1000);
+  delete(@mine[$k]); delete(@empty[$k]);
+}
+END { clear(@ring); clear(@by); clear(@mine); clear(@empty); clear(@u); clear(@held_since); clear(@dep_ring); clear(@dep_by); }

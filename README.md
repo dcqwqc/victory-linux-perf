@@ -127,7 +127,7 @@ Put them in `run.conf` or on the command line (`./run.sh play KEY=VAL`, `./play.
 
 The switches of the shared memory are in [docs/unified-memory.md](docs/unified-memory.md#switches).
 
-How frame times, GPU timings (RGP), GPU memory (RMV) and the kernel's GPU scheduler are measured: [docs/profiling.md](docs/profiling.md). Results: [PCIe traffic](docs/pcie-traffic-rgp.md), [where GPU memory lives](docs/gpu-memory-rmv.md), [driving frames](docs/rgp-driving.md), [long frames while streaming](docs/long-frames-trace.md).
+How frame times, GPU timings (RGP), GPU memory (RMV) and the kernel's GPU scheduler are measured: [docs/profiling.md](docs/profiling.md). Results: [PCIe traffic](docs/pcie-traffic-rgp.md), [where GPU memory lives](docs/gpu-memory-rmv.md), [driving frames](docs/rgp-driving.md), [long frames while streaming](docs/long-frames-trace.md), [page-table updates that hold the card](docs/page-table-holds.md).
 
 ## Known issues
 

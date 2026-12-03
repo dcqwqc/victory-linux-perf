@@ -1,0 +1,22 @@
+// job-trace.bt PID: every graphics/compute job of the game through the kernel's scheduler, and what holds
+// vkd3d-proton's queue thread, one line each with CLOCK_MONOTONIC ns:
+//   Q/R/D ns ring context seqno [thread jobs-waiting jobs-on-card]   queued / given to the card / done
+//   C from to tid   the submit ioctl          W from to tid   waiting for the job 32 back (amdgpu_ctx_wait_prev_fence)
+//   A from to tid   waiting for room for an IB  F from to tid   a futex wait of 0.3 ms or more
+tracepoint:gpu_scheduler:drm_sched_job_queue /pid == $1/ {
+  if (strncmp(str(args.name), "sdma", 4) != 0) {
+    printf("Q %llu %s %llu %llu %s %u %d\n", nsecs, str(args.name), args.fence_context, args.fence_seqno, comm, args.job_count, args.hw_job_count);
+    @mine[args.fence_context] = 1;
+  }
+}
+tracepoint:gpu_scheduler:drm_sched_job_run /@mine[args.fence_context]/ { printf("R %llu %s %llu %llu\n", nsecs, str(args.name), args.fence_context, args.fence_seqno); }
+tracepoint:gpu_scheduler:drm_sched_job_done /@mine[args.fence_context]/ { printf("D %llu - %llu %llu\n", nsecs, args.fence_context, args.fence_seqno); }
+kprobe:amdgpu_cs_ioctl /pid == $1 && comm == "vkd3d_queue"/ { @c[tid] = nsecs; }
+kretprobe:amdgpu_cs_ioctl /@c[tid]/ { printf("C %llu %llu %d\n", @c[tid], nsecs, tid); delete(@c[tid]); }
+kprobe:amdgpu_ctx_wait_prev_fence /pid == $1 && comm == "vkd3d_queue"/ { @w[tid] = nsecs; }
+kretprobe:amdgpu_ctx_wait_prev_fence /@w[tid]/ { if (nsecs - @w[tid] > 100000) { printf("W %llu %llu %d\n", @w[tid], nsecs, tid); } delete(@w[tid]); }
+kprobe:amdgpu_sa_bo_new /pid == $1 && comm == "vkd3d_queue"/ { @a[tid] = nsecs; }
+kretprobe:amdgpu_sa_bo_new /@a[tid]/ { if (nsecs - @a[tid] > 100000) { printf("A %llu %llu %d\n", @a[tid], nsecs, tid); } delete(@a[tid]); }
+tracepoint:syscalls:sys_enter_futex /pid == $1 && comm == "vkd3d_queue"/ { @f[tid] = nsecs; }
+tracepoint:syscalls:sys_exit_futex /@f[tid]/ { if (nsecs - @f[tid] > 300000) { printf("F %llu %llu %d\n", @f[tid], nsecs, tid); } delete(@f[tid]); }
+END { clear(@mine); clear(@c); clear(@w); clear(@a); clear(@f); }
