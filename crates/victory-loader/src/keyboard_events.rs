@@ -92,6 +92,40 @@ const PAD_INDEX: u32 = 1;
 /// preference; ids = joaat of their `INPUT_*` names).
 type KeyEntry = (u32, Vec<u32>, Vec<u32>);
 
+// Context-specific lists override the generic gameplay order. The four
+// confirmation keys retain their regular footer fallbacks.
+fn context_actions(entries: &[KeyEntry], key: u32, menu: bool, vehicle: bool) -> Vec<u32> {
+    let regular = entries.iter().find(|(k, _, _)| *k == key);
+    if menu {
+        let mut actions = match key {
+            // Fixed native glyphs show Ctrl for B and F for Y.
+            // Retain the previous menu actions as lower-priority alternatives.
+            0xa2 | 0xa3 => vec![joaat("INPUT_MAP_MENU_CANCEL"), joaat("INPUT_GAME_MENU_CANCEL"),
+                                joaat("INPUT_FRONTEND_CANCEL"), joaat("INPUT_FRONTEND_RRIGHT")],
+            0x46 => vec![joaat("INPUT_FRONTEND_Y"), joaat("INPUT_FRONTEND_RUP")],
+            _ => Vec::new(),
+        };
+        if let Some((_, play, menu)) = regular {
+            for id in if menu.is_empty() { play } else { menu } {
+                if !actions.contains(id) { actions.push(*id); }
+            }
+        }
+        return actions;
+    }
+    let contextual = key | if vehicle { 0x100 } else { 0x200 };
+    let specific = entries.iter().find(|(k, _, _)| *k == contextual);
+    let mut actions = specific.or(regular).map(|(_, play, _)| play.clone()).unwrap_or_default();
+    if matches!(key, 0x20 | 0x0d | 0x08 | 0x1b) {
+        if let Some((_, _, menu)) = regular {
+            for id in menu {
+                if !actions.contains(id) { actions.push(*id); }
+            }
+        }
+    }
+    actions
+}
+
+
 /// The keys' actions: from `VICTORY_NATIVE_KEYS` (read again when the file changes, looked at at
 /// most once a second) or `VICTORY_KEY_ACTIONS`.
 struct KeyMap {
@@ -536,9 +570,12 @@ fn retranslate_held(base: usize, in_menu: bool) {
     }
     let map = KEY_MAP.lock().unwrap_or_else(|p| p.into_inner());
     for key in keys {
-        let Some((_, play, menu)) = map.entries.iter().find(|(k, _, _)| *k == key) else { continue };
-        let actions: Vec<u32> = if in_menu { menu.iter().chain(play.iter()).copied().collect() } else { play.clone() };
-        let Some((_, new_sources)) = resolve_active_sources(base, &actions) else { continue };
+        if arrow_dpad_source(key).is_some() { continue; }
+        let actions = context_actions(&map.entries, key, in_menu, IN_VEHICLE.load(Ordering::Relaxed));
+        let Some((_, new_sources)) = resolve_active_sources(base, &actions) else {
+            apply_release(&mut held, key, |src, kind, val| send_pad_event(object, handler, src, kind, val));
+            continue;
+        };
         let old_sources: Vec<(u32, bool, f32)> =
             held.iter().filter(|h| h.key == key).map(|h| (h.source, h.axis, h.value)).collect();
         let same = old_sources.len() == new_sources.len()
@@ -622,7 +659,14 @@ fn parse_native_keys(text: &str) -> Vec<KeyEntry> {
         .map(|l| l.split('#').next().unwrap_or(""))
         .filter_map(|l| {
             let (key, actions) = l.split_once('=')?;
-            let key = key_code(key)?;
+            let (key, context) = key.trim().split_once('@').unwrap_or((key.trim(), ""));
+            let context = match context.trim().to_ascii_lowercase().as_str() {
+                "" => 0,
+                "vehicle" => 0x100,
+                "foot" => 0x200,
+                _ => return None,
+            };
+            let key = key_code(key)? | context;
             let (play, menu) = actions.split_once('|').unwrap_or((actions, ""));
             let (play, menu) = (ids(play), ids(menu));
             (!play.is_empty() || !menu.is_empty()).then_some((key, play, menu))
@@ -718,7 +762,18 @@ fn resolve_active_sources(base: usize, actions: &[u32]) -> Option<(u32, Vec<(u32
     None
 }
 
-fn wheel_r_source(
+// Match native prompt slots 32 (Xbox X = R) and 33 (Xbox Y = F).
+fn wheel_face_source(key: u32) -> Option<([u32; 4], u32)> {
+    match key {
+        0x52 => Some(([joaat("INPUT_FRONTEND_X"), joaat("INPUT_FRONTEND_RLEFT"),
+                       joaat("INPUT_SCRIPT_RLEFT"), joaat("INPUT_CONTEXT_X")], 0x3007)),
+        0x46 => Some(([joaat("INPUT_FRONTEND_Y"), joaat("INPUT_FRONTEND_RUP"),
+                       joaat("INPUT_SCRIPT_RUP"), joaat("INPUT_CONTEXT_Y")], 0x3004)),
+        _ => None,
+    }
+}
+
+fn wheel_face_resolution(
     found: Option<(u32, Vec<(u32, bool, f32)>)>,
     expected: u32,
 ) -> (u32, Vec<(u32, bool, f32)>) {
@@ -734,21 +789,16 @@ fn wheel_r_source(
 /// On the title's thread, inside the keyboard's event broadcast.
 unsafe fn translate(me: &Relay, e: &Event) {
     let key = e.source >> 8;
-    let (play, menu) = {
+    if !matches!(e.kind, 7 | 11) { return; }
+    // Ignore unmapped presses before scanning the live action table.
+    // Always deliver releases, including after a profile edit.
+    if e.kind == 7 && arrow_dpad_source(key).is_none() {
         let mut map = KEY_MAP.lock().unwrap_or_else(|p| p.into_inner());
-        if e.kind == 7 {
-            map.refresh();
-        }
-        if let Some((_, play, menu)) = map.entries.iter().find(|(k, _, _)| *k == key) {
-            (play.clone(), menu.clone())
-        } else if arrow_dpad_source(key).is_some() || e.kind == 11 {
-            // Arrow keys are a fixed controller D-pad mapping; unlike normal
-            // keys they do not need an action-list entry to resolve.
-            (Vec::new(), Vec::new())
-        } else {
+        map.refresh();
+        if !map.entries.iter().any(|(k, _, _)| (*k & 0xff) == key) {
             return;
         }
-    };
+    }
     let base = IMAGE.load(Ordering::Relaxed);
     if base == 0 {
         return;
@@ -762,9 +812,12 @@ unsafe fn translate(me: &Relay, e: &Event) {
     let nav = !playing && MENU_ACTIONS.iter().any(|&id| action_active(find_action(base, id, &mut 0)));
     let (in_menu, in_wheel) = classify_context(playing, map,
         radial && WHEEL_OPENED.load(Ordering::Relaxed), wheel_hold_active(std::time::Instant::now()), nav);
-    // In play only the play actions; in a menu the menu actions first.
-    let actions: Vec<u32> = if in_menu { menu.iter().chain(play.iter()).copied().collect() } else { play };
-    let in_veh = !in_menu && IN_VEHICLE.load(Ordering::Relaxed);
+    let in_veh = !in_menu && action_active(find_action(base, VEH_ACCEL_ACTION, &mut 0));
+    let actions = {
+        let mut map = KEY_MAP.lock().unwrap_or_else(|p| p.into_inner());
+        if e.kind == 7 { map.refresh(); }
+        context_actions(&map.entries, key, in_menu, in_veh)
+    };
     let send = |source: u32, kind: u32, value: f32| {
         let final_val = if kind == 3 {
             if in_veh && source == 0x3010 {
@@ -827,49 +880,11 @@ unsafe fn translate(me: &Relay, e: &Event) {
             if held.iter().any(|h| h.key == key) {
                 return;
             }
-            let wheel_override = if in_wheel {
-                match key {
-                    // F -> console X (RLEFT = 0x3007), R -> console Y (RUP = 0x3004).
-                    0x46 => Some((
-                        vec![
-                            joaat("INPUT_FRONTEND_X"),
-                            joaat("INPUT_FRONTEND_RLEFT"),
-                            joaat("INPUT_SCRIPT_RLEFT"),
-                            joaat("INPUT_CONTEXT_X"),
-                            joaat("INPUT_GAME_MENU_OPTION"),
-                            joaat("INPUT_MAP_MENU_OPTION"),
-                        ],
-                        0x3007u32,
-                    )),
-                    0x52 => Some((
-                        vec![
-                            joaat("INPUT_FRONTEND_Y"),
-                            joaat("INPUT_FRONTEND_RUP"),
-                            joaat("INPUT_SCRIPT_RUP"),
-                            joaat("INPUT_CONTEXT_Y"),
-                        ],
-                        0x3004u32,
-                    )),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            let resolved = wheel_override
-                .as_ref()
-                .and_then(|(ids, fallback)| {
-                    // R must produce the wheel's Y button even when a generic
-                    // active frontend action resolves to a different source.
-                    // Preserve F's existing action resolution (known working).
-                    if key == u32::from(b'R') {
-                        let found = resolve_active_sources(base, ids);
-                        Some(wheel_r_source(found, *fallback))
-                    } else {
-                        resolve_active_sources(base, ids)
-                            .or_else(|| Some((0, vec![(*fallback, false, 1.0)])))
-                    }
+            let resolved = if in_wheel {
+                wheel_face_source(key).map(|(ids, expected)| {
+                    wheel_face_resolution(resolve_active_sources(base, &ids), expected)
                 })
-                .or_else(|| resolve_active_sources(base, &actions));
+            } else { None }.or_else(|| resolve_active_sources(base, &actions));
             if let Some((id, sources)) = resolved {
                 if matches!(id, OPEN_WHEEL_ACTION | OPEN_EMOTE_WHEEL | SELECT_ITEM_WHEEL) {
                     *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) =
@@ -1217,13 +1232,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wheel_r_uses_only_the_intended_face_button() {
+    fn wheel_faces_match_the_native_prompt_slots() {
+        assert_eq!(wheel_face_source(0x52).unwrap().1, 0x3007);
+        assert_eq!(wheel_face_source(0x46).unwrap().1, 0x3004);
+        assert!(wheel_face_source(0x51).is_none());
         let expected = 0x3004;
         let correct = (17, vec![(expected, false, 1.0)]);
-        assert_eq!(wheel_r_source(Some(correct.clone()), expected), correct);
+        assert_eq!(wheel_face_resolution(Some(correct.clone()), expected), correct);
         for found in [None, Some((19, vec![(0x3007, false, 1.0)])),
             Some((20, vec![(expected, false, 1.0), (0x3007, false, 1.0)]))] {
-            assert_eq!(wheel_r_source(found, expected), (0, vec![(expected, false, 1.0)]));
+            assert_eq!(wheel_face_resolution(found, expected), (0, vec![(expected, false, 1.0)]));
         }
     }
 
@@ -1260,6 +1278,33 @@ Esc = INPUT_FRONTEND_PAUSE, INPUT_FRONTEND_RRIGHT | INPUT_FRONTEND_RRIGHT
 ");
         assert!(profile[0].1.contains(&joaat("INPUT_FRONTEND_RDOWN")));
         assert!(profile[1].1.contains(&joaat("INPUT_FRONTEND_RRIGHT")));
+    }
+
+    #[test]
+    fn contextual_bindings_override_vehicle_and_foot_actions() {
+        let entries = parse_native_keys("Ctrl = INPUT_VEH_DUCK, INPUT_DUCK | INPUT_FRONTEND_CANCEL
+Ctrl@foot = INPUT_DUCK
+Ctrl@vehicle = INPUT_VEH_DUCK
+Space = INPUT_JUMP | INPUT_FRONTEND_ACCEPT
+Space@foot = INPUT_JUMP
+");
+        assert_eq!(context_actions(&entries, 0xa2, false, false), vec![joaat("INPUT_DUCK")]);
+        assert_eq!(context_actions(&entries, 0xa2, false, true), vec![joaat("INPUT_VEH_DUCK")]);
+        assert!(context_actions(&entries, 0xa2, true, false).contains(&joaat("INPUT_FRONTEND_CANCEL")));
+        assert_eq!(context_actions(&entries, 0x20, false, false), vec![joaat("INPUT_JUMP"), joaat("INPUT_FRONTEND_ACCEPT")]);
+    }
+
+    #[test]
+    fn native_menu_glyph_aliases_preserve_existing_actions() {
+        let map = parse_native_keys("Ctrl = INPUT_DUCK | INPUT_FRONTEND_RS
+F = INPUT_ENTER | INPUT_GAME_MENU_OPTION
+");
+        let cancel = context_actions(&map, 0xa2, true, false);
+        assert!(cancel.contains(&joaat("INPUT_FRONTEND_CANCEL")));
+        assert!(cancel.contains(&joaat("INPUT_FRONTEND_RS")));
+        let y = context_actions(&map, 0x46, true, false);
+        assert_eq!(y[0], joaat("INPUT_FRONTEND_Y"));
+        assert!(y.contains(&joaat("INPUT_GAME_MENU_OPTION")));
     }
 
     #[test]
