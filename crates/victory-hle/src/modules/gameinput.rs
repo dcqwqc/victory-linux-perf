@@ -691,6 +691,7 @@ struct PadState {
     right_y: f32,
 }
 
+/// A new button press or deliberate analog motion, not release or idle jitter.
 #[cfg(any(windows, test))]
 fn prompt_pad_activity(pad: PadState, previous: PadState) -> bool {
     let moved = |value: f32, old: f32| value.abs() >= 0.30 && (value - old).abs() >= 0.15;
@@ -3443,6 +3444,22 @@ mod tests {
             [true, false, true]
         );
         assert_eq!(buttons.update([false, false, false], false), [false; 3]);
+    }
+
+    #[test]
+    fn prompt_activity_ignores_drift_and_button_release() {
+        let idle = PadState::default();
+        let pressed = PadState { buttons: A, ..idle };
+        assert!(prompt_pad_activity(pressed, idle));
+        assert!(!prompt_pad_activity(pressed, pressed));
+        assert!(!prompt_pad_activity(idle, pressed));
+        let drift = PadState { right_x: 0.12, ..idle };
+        assert!(!prompt_pad_activity(drift, idle));
+        let moved = PadState { right_x: 0.55, ..idle };
+        assert!(prompt_pad_activity(moved, drift));
+        let jitter = PadState { right_x: 0.58, ..idle };
+        assert!(!prompt_pad_activity(jitter, moved));
+        assert!(!prompt_pad_activity(idle, moved));
     }
 
     #[test]

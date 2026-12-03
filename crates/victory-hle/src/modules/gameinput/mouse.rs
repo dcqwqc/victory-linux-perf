@@ -259,6 +259,7 @@ impl WheelStick {
 /// Snapshot returned to `gameinput.rs` in `VICTORY_NATIVE_INPUT=1` mode.
 #[derive(Default)]
 pub(super) struct NativeMouse {
+    /// Held buttons: bit 0=LMB, 1=RMB, 2=MMB, 3=X1, 4=X2.
     pub(super) buttons: u8,
     pub(super) focused: bool,
     pub(super) wheel: Vec<i8>,
