@@ -92,6 +92,25 @@ const PAD_INDEX: u32 = 1;
 /// preference; ids = joaat of their `INPUT_*` names).
 type KeyEntry = (u32, Vec<u32>, Vec<u32>);
 
+// Prefer actual active cancel actions, not a guessed controller button.
+const CANCEL_ACTIONS: [u32; 5] = [
+    joaat("INPUT_MAP_MENU_CANCEL"), joaat("INPUT_GAME_MENU_CANCEL"),
+    joaat("INPUT_FRONTEND_CANCEL"), joaat("INPUT_FRONTEND_RRIGHT"),
+    joaat("INPUT_CURSOR_CANCEL"),
+];
+
+fn interaction_cancel_actions(key: u32, playing: bool, menu: bool, vehicle: bool, wheel: bool) -> Vec<u32> {
+    if !matches!(key, 0xa2 | 0xa3 | 0x08) || wheel || vehicle || (playing && !menu) {
+        return Vec::new();
+    }
+    let mut actions = CANCEL_ACTIONS.to_vec();
+    // Interaction-only exits are not generic gameplay aliases.
+    if !menu {
+        actions.extend([joaat("INPUT_MINIGAME_QUIT"), joaat("INPUT_QUIT"), joaat("INPUT_RELEASE")]);
+    }
+    actions
+}
+
 // Context-specific lists override the generic gameplay order. The four
 // confirmation keys retain their regular footer fallbacks.
 fn context_actions(entries: &[KeyEntry], key: u32, menu: bool, vehicle: bool) -> Vec<u32> {
@@ -100,8 +119,7 @@ fn context_actions(entries: &[KeyEntry], key: u32, menu: bool, vehicle: bool) ->
         let mut actions = match key {
             // Fixed native glyphs show Ctrl for B and F for Y.
             // Retain the previous menu actions as lower-priority alternatives.
-            0xa2 | 0xa3 => vec![joaat("INPUT_MAP_MENU_CANCEL"), joaat("INPUT_GAME_MENU_CANCEL"),
-                                joaat("INPUT_FRONTEND_CANCEL"), joaat("INPUT_FRONTEND_RRIGHT")],
+            0xa2 | 0xa3 | 0x08 => CANCEL_ACTIONS.to_vec(),
             0x46 => vec![joaat("INPUT_FRONTEND_Y"), joaat("INPUT_FRONTEND_RUP")],
             _ => Vec::new(),
         };
@@ -880,11 +898,14 @@ unsafe fn translate(me: &Relay, e: &Event) {
             if held.iter().any(|h| h.key == key) {
                 return;
             }
+            let cancel = interaction_cancel_actions(key, playing, in_menu, in_veh, in_wheel);
             let resolved = if in_wheel {
                 wheel_face_source(key).map(|(ids, expected)| {
                     wheel_face_resolution(resolve_active_sources(base, &ids), expected)
                 })
-            } else { None }.or_else(|| resolve_active_sources(base, &actions));
+            } else { None }
+                .or_else(|| resolve_active_sources(base, &cancel))
+                .or_else(|| resolve_active_sources(base, &actions));
             if let Some((id, sources)) = resolved {
                 if matches!(id, OPEN_WHEEL_ACTION | OPEN_EMOTE_WHEEL | SELECT_ITEM_WHEEL) {
                     *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) =
@@ -1305,6 +1326,20 @@ F = INPUT_ENTER | INPUT_GAME_MENU_OPTION
         let y = context_actions(&map, 0x46, true, false);
         assert_eq!(y[0], joaat("INPUT_FRONTEND_Y"));
         assert!(y.contains(&joaat("INPUT_GAME_MENU_OPTION")));
+    }
+
+    #[test]
+    fn both_cancel_keys_share_frontend_and_interaction_exits() {
+        for key in [0xa2, 0xa3, 0x08] {
+            assert_eq!(interaction_cancel_actions(key, false, true, false, false), CANCEL_ACTIONS);
+            let actions = interaction_cancel_actions(key, false, false, false, false);
+            assert!(actions.contains(&joaat("INPUT_QUIT")));
+            assert!(actions.contains(&joaat("INPUT_RELEASE")));
+            assert!(interaction_cancel_actions(key, true, false, false, false).is_empty());
+            assert!(interaction_cancel_actions(key, false, false, true, false).is_empty());
+            assert!(interaction_cancel_actions(key, false, false, false, true).is_empty());
+        }
+        assert!(interaction_cancel_actions(0x20, false, false, false, false).is_empty());
     }
 
     #[test]
