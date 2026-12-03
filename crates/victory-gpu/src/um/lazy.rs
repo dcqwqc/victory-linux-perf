@@ -798,7 +798,9 @@ fn reserve(base: usize) -> bool {
 /// title's main thread took 1.18 faults a page made real against 1.94, its
 /// faults on a page already faulted fell from 132,000 to 19,000, the time in
 /// faults from 27.8 to 13.4 s and those of 5 ms or more from 1,171 to 470.
-/// Off by default until its frame times are compared.
+/// Off by default: with it the frames were no shorter, and somewhat longer in
+/// both of two alternated pairs (mean 46.4 and 47.5 ms against 44.3 and 45.7,
+/// median p99 98.7 and 102.8 against 93.6 and 93.7).
 fn touch_made() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_TOUCH").is_some_and(|v| v == "1"))
