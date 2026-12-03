@@ -711,9 +711,10 @@ pub(super) fn chrome(
                 let stack: Vec<String> = stack.iter().take_while(|a| **a != 0).map(|a| format!("{a:#x}")).collect();
                 write!(
                     out,
-                    ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"cat\":\"sample\",\"name\":\"{}\",\"args\":{{\"at\":\"{:#x}\",\"stack\":\"{}\"}}}}",
+                    ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"cat\":\"sample\",\"name\":\"{}\",\"args\":{{\"at\":\"{:#x}\",\"rdi\":\"{:#x}\",\"stack\":\"{}\"}}}}",
                     escaped(&names.of(e.a as usize)),
                     e.a,
+                    e.b,
                     stack.join(" ")
                 )?;
             }
