@@ -233,6 +233,7 @@ struct Wait {
     object: u64,
     fence: u64,
     event: usize,
+    name: &'static str,
 }
 
 /// A submission: when it went to the card, from which thread, and from when
@@ -281,6 +282,7 @@ impl Trace {
                     object: e.a,
                     fence: e.b,
                     event: i,
+                    name: e.name,
                 }),
                 Kind::Wake => trace.wakes.entry(e.a).or_default().push((e.t0, e.thread)),
                 Kind::Sent => {
@@ -296,6 +298,47 @@ impl Trace {
                 }
                 Kind::Frame => trace.frames.push((e.t1, e.thread)),
                 Kind::Told | Kind::Poll | Kind::Sample => {}
+            }
+        }
+        // A thread of the title's that watches a fence's value itself (its
+        // samples have `rdi`, what `monitorx` watches, in the fence) waits
+        // for that fence though it calls nothing: from the first such sample
+        // to the setting after the last one, else the last setting within.
+        let sets: Vec<&Event> = events.iter().filter(|e| e.kind == Kind::Told && e.name == "a fence set").collect();
+        let mut fences: Vec<u64> = sets.iter().map(|s| s.a).collect();
+        fences.sort_unstable();
+        fences.dedup();
+        let watched = |i: usize| fences.iter().copied().find(|f| events[i].b.wrapping_sub(*f) < 0x40);
+        let mut samples: HashMap<u32, Vec<usize>> = HashMap::new();
+        for (i, e) in events.iter().enumerate().filter(|(_, e)| e.kind == Kind::Sample) {
+            samples.entry(e.thread).or_default().push(i);
+        }
+        for (&thread, of) in &samples {
+            let mut at = 0;
+            while at < of.len() {
+                let Some(fence) = watched(of[at]) else {
+                    at += 1;
+                    continue;
+                };
+                let run = of[at..].iter().take_while(|&&i| watched(i) == Some(fence)).count();
+                let (first, last) = (events[of[at]].t0, events[of[at + run - 1]].t0);
+                let next = of.get(at + run).map_or(u64::MAX, |&i| events[i].t0);
+                let of_it = || sets.iter().filter(|s| s.a == fence);
+                let end = of_it().find(|s| s.t0 > last && s.t0 <= next).or_else(|| of_it().filter(|s| s.t0 > first && s.t0 <= last).last());
+                // (The title's values are not the host's: the setting follows
+                // the submission that ended last before it.)
+                let ended = |set: &Event| trace.runs.iter().filter(|r| r.on != (0, 0) && r.on.1 <= set.t0).max_by_key(|r| r.on.1).map(|r| r.fence);
+                if let Some((set, host)) = end.and_then(|set| Some((set, ended(set)?))) {
+                    trace.waits.entry(thread).or_default().push(Wait {
+                        t0: first,
+                        t1: set.t0,
+                        object: 0,
+                        fence: host,
+                        event: of[at],
+                        name: "watches a fence's value",
+                    });
+                }
+                at += run;
             }
         }
         for waits in trace.waits.values_mut() {
@@ -381,7 +424,7 @@ impl Trace {
                 break;
             };
             self.doing(thread, w.t1, t, &mut out);
-            let name = self.events[w.event].name;
+            let name = w.name;
             if w.fence != 0 && w.fence != COPY_QUEUE {
                 match self.card(w.fence, w.t1, until, &mut out) {
                     Some((sender, at)) if at < t => {
@@ -625,7 +668,7 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
                 (0, None) => "nobody seen".into(),
                 _ => "the card".into(),
             };
-            let g = groups.entry((thread, format!("{} at {site}", e.name), by)).or_default();
+            let g = groups.entry((thread, format!("{} at {site}", w.name), by)).or_default();
             let took = w.t1.min(stop) - w.t0.max(start);
             *g = (g.0 + took, g.1 + 1, g.2.max(took));
         }
@@ -860,6 +903,45 @@ mod tests {
         );
         // End to end: no part of the frame is missing or counted twice.
         assert!(chain.windows(2).all(|p| p[0].from == p[1].to));
+    }
+
+    /// The title's thread calls nothing while it waits: it watches the
+    /// fence's value, as its samples show. The chain goes on through the
+    /// card to the thread that sent, as from a wait that was called.
+    #[test]
+    fn a_thread_that_watches_a_fence_waits_for_the_card() {
+        let watching = 0x510;
+        let events = vec![
+            event(Kind::Frame, "present", 1, (1000, 1000), 0, 0),
+            event(Kind::Frame, "present", 1, (2000, 2000), 0, 0),
+            event(Kind::Span, "present", 1, (1900, 2000), 0, 0),
+            event(Kind::Sample, "a sample", 1, (1200, 1200), 0x4fb0bda, watching),
+            event(Kind::Sample, "a sample", 1, (1400, 1400), 0x4fb0bda, watching),
+            event(Kind::Sample, "a sample", 1, (1600, 1600), 0x4fb0c03, watching),
+            event(Kind::Sample, "a sample", 1, (1800, 1800), 0x1234, 0),
+            // The relay sets the fence at 0x500 as the card ends 11, then 12.
+            event(Kind::Told, "a fence set", 5, (1510, 1510), 0x500, 911),
+            event(Kind::Told, "a fence set", 5, (1690, 1690), 0x500, 912),
+            event(Kind::Sent, "ExecuteCommandLists", 3, (1290, 1300), 11, 1),
+            event(Kind::Sent, "ExecuteCommandLists", 3, (1390, 1400), 12, 2),
+            event(Kind::Span, "steps", 3, (1100, 1290), 0, 0),
+        ];
+        let trace = Trace::new(events, &[(1310, 1500), (1500, 1680)]);
+        let chain = trace.chain(1, 2000, 1000);
+        assert_eq!(
+            causes(&chain),
+            [
+                (1, 1900, 2000, "present"),
+                (1, 1690, 1900, OUTSIDE),
+                (0, 1680, 1690, "the card was done, the wait not over yet"),
+                (0, 1500, 1680, "the card running submissions"),
+                (0, 1310, 1500, "the card running submissions"),
+                (0, 1300, 1310, "sent, the card not started yet"),
+                (3, 1290, 1300, "ExecuteCommandLists"),
+                (3, 1100, 1290, "steps"),
+                (3, 1000, 1100, OUTSIDE),
+            ]
+        );
     }
 
     /// A wait nobody was seen to end (a timer) is a cause of its own, and
