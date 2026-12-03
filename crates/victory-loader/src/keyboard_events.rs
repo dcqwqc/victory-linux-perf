@@ -847,16 +847,6 @@ fn retranslate_held(base: usize, in_menu: bool) {
     }
 }
 
-/// Held pad sources must receive their release even if a live edit removed
-/// the key or replaced its binding with a meta-action. An empty action pair
-/// deliberately skips meta-action handling; apply_release uses HELD instead.
-fn event_key_actions(entries: &[KeyEntry], key: u32, releasing_held: bool) -> Option<(Vec<u32>, Vec<u32>)> {
-    if releasing_held {
-        return Some((Vec::new(), Vec::new()));
-    }
-    entries.iter().find(|(k, _, _)| *k == key).map(|(_, play, menu)| (play.clone(), menu.clone()))
-}
-
 fn parse_key_actions(spec: &str) -> Vec<KeyEntry> {
     let hex = |x: &str| u32::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok();
     spec.split(',')
