@@ -2388,13 +2388,17 @@ pub(crate) fn let_go_idle() {
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
         Some([budget, used, ..]) if keep => {
-            // Use real DXGI committed VRAM (not subtracting fragmented free
-            // holes inside 64 MiB heaps) so eviction runs before RADV spills
-            // VRAM to shared GTT RAM and always re-opens the admission line.
+            // By what textures hold of the card, as `vram_keep` says of its
+            // `used`: free space in our blocks is room already, and the
+            // admission line ([`room`]) counts it so too (empty blocks go
+            // back by the pool's own sweep). By the card's share alone, a
+            // card at 88 % with 12 % of it free in our blocks let textures
+            // go after 2 s idle where 4 s is meant up to 86 % (xmem pull
+            // request #164, eirik200).
             let effective = used
                 + crate::shadow::card_room_kept()
                 + targets_room_kept();
-            crate::host::vram_keep(budget, effective)
+            crate::host::vram_keep(budget, effective.saturating_sub(crate::pool::texture_room()))
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };

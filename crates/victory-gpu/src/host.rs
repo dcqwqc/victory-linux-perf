@@ -3682,6 +3682,24 @@ unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, conte
     }
 }
 
+/// `VICTORY_LINE_PRIORITY=<n>` (off unless set): the Windows thread priority
+/// (1 above normal, 2 highest, 15 time critical) of the threads the frame
+/// waits for once the card has run a flight: the relay that lands it and
+/// sets the title's fences, its helper, and the thread that submits. On the
+/// camera sweep 2.1 ms a frame of an ordinary frame's chain were threads
+/// woken and not yet running, with the title using every core (2026-12-03).
+/// Wine turns the priority into a nice value where the limit allows it.
+pub(crate) fn line_priority(thread: &str) {
+    static ASKED: OnceLock<Option<i32>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| std::env::var("VICTORY_LINE_PRIORITY").ok().and_then(|v| v.trim().parse().ok()));
+    if let Some(priority) = asked {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+        // SAFETY: this thread's own priority.
+        let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
+        tracing::info!(thread, priority, set, "a thread of the line at the priority asked for (VICTORY_LINE_PRIORITY)");
+    }
+}
+
 /// The thread that settles the flights once the card has run them all
 /// ([`late`]): without it a bottom-of-pipe write would reach the title only
 /// at the next call that settles, and a title thread that polls such a
@@ -3689,6 +3707,7 @@ unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, conte
 /// see it.
 fn late_helper() {
     crate::cores::keep_on_fast_cores("victory-late-wait");
+    line_priority("victory-late-wait");
     let Some(host) = host() else {
         return;
     };
@@ -3829,6 +3848,7 @@ struct RelayFetch {
 /// lists and looking at what queues hold are left to [`late_helper`].
 fn relay_worker() {
     crate::cores::keep_on_fast_cores("victory-relay");
+    line_priority("victory-relay");
     let Some(host) = host() else {
         return;
     };
