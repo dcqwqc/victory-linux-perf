@@ -150,7 +150,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let files = Files::new(file, Io::chosen());
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
+    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files, prompt_archive: super::glyphs::is_archive(&name) });
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
     }
@@ -277,6 +277,7 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     files: Files,
+    prompt_archive: bool,
 }
 
 /// How files are read (`VICTORY_DSTORAGE_IO`).
@@ -1441,7 +1442,19 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         Some(tables) => bcpack::decode(bc, &source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        None => {
+            let written = inflate(&source, out).map_err(|hr| fail(hr, "zlib"))?;
+            if options & MEMORY_SOURCE == 0
+                && super::glyphs::matches_request(request.offset, request.source_size, written)
+            {
+                // SAFETY: the title retains our file object through completion.
+                let file = unsafe { &*request.source.cast::<Instance<File>>() };
+                if file.state.prompt_archive {
+                    super::glyphs::replace(&mut out[..written]);
+                }
+            }
+            Ok(written)
+        },
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),

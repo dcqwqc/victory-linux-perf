@@ -84,3 +84,9 @@ Thumbs.db
 /fix/
 *.log
 vkd3d-proton.cache*
+
+# Local generated prompt movies and Python caches
+*.gfx
+*.gfx.stamp
+__pycache__/
+*.pyc
