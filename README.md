@@ -81,9 +81,12 @@ Put them in `run.conf` or on the command line (`./run.sh play KEY=VAL`, `./play.
 | `VICTORY_MOUSE_SENS` | `1` | mouse look sensitivity multiplier |
 | `VICTORY_PAD_DEADZONE` | `0` | a dead zone on the pads' sticks, a share of their travel (0 to 1); `0`: only the title's own |
 | `VICTORY_LAZY` | on | `0`: map the title's pages whole instead of lazily |
+| `VICTORY_LAZY_TOUCH` | off | `1`: a page of the title's mapped at its first touch is read once at its first byte, so the kernel fills in the whole page in one fault (about half the time the title's main thread spends in such faults on the camera sweep, but frames about 2 ms longer in two alternated pairs) |
 | `VICTORY_PORT_HEAP` | on | `0`: Windows heap instead of mimalloc |
 | `VICTORY_QUAD_BRANCHES` | on | `0`: no quad-wide pixel shader branches under WQM |
 | `VICTORY_EARLY_ALL` | off | `1`: prepare every pipeline when the title creates it (fewer hitches) |
+| `VICTORY_WARM_JOBS` | half the logical processors, at most 10, limited by memory | e.g. `16`: processes that prepare the pipelines (1 to 64) |
+| `VICTORY_WARM_SYNC` | off | `1`: each prepared pipeline's file is synced to the disk as it is written, as before (slower; a file a power cut leaves short is made again either way) |
 | `VICTORY_NAN_GUARD` | off | `1`: clamp NaN and infinite pixel colours (re-run `./run.sh shaders`) |
 | `VICTORY_EARLY_DEPTH` | off | `1`: early depth test on eligible pixel shaders (re-run `./run.sh shaders`) |
 | `VICTORY_SMART_BARRIERS` | off | `1`: a wait for work that only read before flushes no cache (write after read); about 20 % fewer frames of 100 ms or more in the camera sweep, still being play-tested |
@@ -96,6 +99,7 @@ Put them in `run.conf` or on the command line (`./run.sh play KEY=VAL`, `./play.
 | `VICTORY_STAND_IN_REMAKE` | auto | stand-in views made anew, not copied (auto: where the host's views are 64 bytes) |
 | `VICTORY_TITLE_WATCHDOG` | off | `1`: the title's hang handlers (a cross-queue wait's and its heartbeat watchdog) stop the run as on the console |
 | `VICTORY_SKIP_BINK` | off | `1`: skip the title's movies that play once (logos, intro); `all`: the looping menu backgrounds too (they stay dark) |
+| `VICTORY_SKIP_INTRO` | off | `1`: skip only the intro movie, straight to the menu; the other movies play |
 | `VICTORY_QUAD_GUARD` | off | `1`: pixel quad reads (DPP) take only from lanes that ran the block; `2`: pixel `ds_swizzle` quad reads too. Glass drawn by one pixel shader otherwise shows coloured blocks (re-run `./run.sh shaders`) |
 | `VICTORY_KILL_CONTINUE` | off | `1`: a pixel the title kills runs on as a quad helper (a demote, not discard and return), so later 2x2 quad reads see its values. Frosted windows otherwise blink with grey lines and dot grids. Changes every pixel program with a kill (they are translated again) |
 | `VICTORY_GLASS_DITHER_OFF` | off | `1`: the house window glass program takes one light-grid cell for every pixel (its 32-lane dither breaks on 64-lane waves: stripes that blink every other frame); the console's per-pixel dither is lost |
@@ -103,9 +107,14 @@ Put them in `run.conf` or on the command line (`./run.sh play KEY=VAL`, `./play.
 | `VICTORY_KEEP_GPU_WRITTEN` | on | `0`: an upload from title memory may overwrite levels a GPU copy wrote into a texture (the baked decorations on faces and shirts showed confetti) |
 | `VICTORY_BC7_DICTIONARY` | on | `0`: the old reading of the BC7 table's entries (31 indices, one pixel early) |
 | `VICTORY_LOD_SCALE` | off | e.g. `0.35`: how far detailed models reach (1.0, the title's, is 1,000 m; 0.05 to 1.0); fewer draws, more pop-in. Kept against the title's later resets |
-| `VICTORY_SMALL_CULL` | off | e.g. `2.5`: small objects go sooner the higher it is (the title's 1.0; 0.25 to 16) |
+| `VICTORY_SMALL_CULL` | off | e.g. `2.5`: small objects go sooner the higher it is (the title's 1.0; 0.25 to 128) |
 | `VICTORY_VEHICLE_LOD_BIAS` | off | e.g. `0.5`: simpler distant vehicles the higher it is (the title's 0.0; -2 to 4) |
+| `VICTORY_LOW_SHADOWS`, `VICTORY_SHADOW_CASCADES`, `VICTORY_SHADOW_DIST`, `VICTORY_GRASS_SHADOWS`, `VICTORY_SHADOW_EXTRAS` | off | shadows: map resolution `512` to `2048`; cascades `1` to `3` (the title's 4); `low` for the shortest shadow distances; `0` for no grass shadows, and none of alpha-tinted surfaces and particles |
+| `VICTORY_LOW_VOLUMETRIC`, `VICTORY_VOLUMETRIC_QUALITY` | off | `1`: a 128 px volumetric/reflection map; `0` to `3`: the volumetrics' raymarch and lighting quality |
+| `VICTORY_TREE_QUALITY`, `VICTORY_TREE_TESS`, `VICTORY_FOLIAGE_TIER`, `VICTORY_TESS_LOW`, `VICTORY_ITER_TIER`, `VICTORY_WORLD_DIST_SCALE` | off | trees `0` to `3`, `0` for no tree tessellation, `0` for the nearest foliage tier, `1` for low tessellation, `0` for the lowest subsystem iteration tier, `0.05` to `1.0` for the world's LOD distances. All at their lowest with the three switches above: 26 ms a frame against 46 on the camera sweep, distant detail and shadows gone |
 | `VICTORY_CARD_POOL` | on | `0`: buffers of 256 KiB or less made for the card (indirect batches, budgets, arguments) each get a committed resource of their own again; on, they share 4 MiB heaps (the driver gives every committed buffer 256 KiB of the card) |
+| `VICTORY_STAGING_REST_MS` | `5000` | Milliseconds a texture staging piece rests before it is reused (xmem #279 used `250`; with it the camera sweep had more frames of 100 ms or more) |
+| `VICTORY_SKIP_COVERED` | off | `1`: a texture refresh is skipped when earlier GPU copies already cover every level of the upload (xmem #248; no gain on the camera sweep) |
 | `VICTORY_BVH_BUILDER` | off | `1`: experimental ray tracing |
 | `VICTORY_LOOP_CAPS` | off | `<hash>=<cap>[,…]`: a lower loop limit for the named shaders (16 hex digits from the log), e.g. `a1b20bc47e3c9597=512,e8c962358d862e3f=512` for the ray traversal lanes stuck on bad nodes; ray tracing only |
 | `VICTORY_SWEEP_SETTLE` | off | `1`: the sweep of idle host objects first waits until the card has run everything sent (the card runs empty every 1.5 s, a long frame each time), as before |
@@ -113,6 +122,7 @@ Put them in `run.conf` or on the command line (`./run.sh play KEY=VAL`, `./play.
 | `SAFE` | `0` | `1`: conservative fallback switches |
 | `MUTE` | `0` | `1`: no audio |
 | `VICTORY_AUDIO_RT` | `1` | `0`: the title's audio threads keep the priority Wine gives them. On: `tools/audio-rt.py` moves them to real-time priority (`SCHED_RR`) while the title plays, so a CPU the title saturates does not make the sound crackle with every frame dip. Needs a real-time limit (`ulimit -r`) of at least 10 |
+| `VICTORY_LATE_FENCE` | off | `1`: a queue's wait on a fence whose signal is already in the line of flights is met at once; its work goes to the card behind that signal instead of the sending thread waiting for the card to drain |
 
 The switches of the shared memory are in [docs/unified-memory.md](docs/unified-memory.md#switches).
 
@@ -124,6 +134,13 @@ How frame times, GPU timings (RGP), GPU memory (RMV) and the kernel's GPU schedu
 - **`VICTORY_LAZY_CARD=1` is broken**: ground and buildings go missing or black. Off by default.
 - **Ray tracing** (`VICTORY_BVH_BUILDER=1`) is experimental and costly; some ray-tracing shaders hang RADV's compiler and are skipped (`warm-bad.txt`).
 - **Resolution does not buy speed** on PCIe 3.0: see [Measured](#measured).
+
+## Wine
+
+A crash in `ntdll.dll` (`RtlWakeAddressSingle`, a read near null) or a freeze
+at a random moment, minutes or hours in, is Wine's wait-on-address wake race,
+fixed in Wine by `81e52628b` (2026-10-14). `tools/wake-race.sh` tells whether
+the Wine or Proton you run on has it; if it does, use one that has that commit.
 
 ## Patches
 
@@ -159,7 +176,7 @@ Every change carried here keeps its author in git; ported commits name their sou
 - **ryuki** ([YukiRyuu/RYUKI-7900XT](https://github.com/YukiRyuu/RYUKI-7900XT)), from Op-lite's OP-lite: the mimalloc build feature.
 - **codec-d** (cool_fox fork): two presented planes composed into one image (`VICTORY_PLANES`).
 - [PastiiJay/klbf-lab](https://github.com/PastiiJay/klbf-lab) (Op-lite's `VICTORY_PLANE_NOW`): the stale presented plane.
-- **Ported from [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem)** (2 Dec 2026), each under its author: **psy** (the BC7 table read as BCPack.dll reads it), an author committing as Unverified (`VICTORY_KEEP_GPU_WRITTEN`: a GPU copy's levels kept from later uploads), **ramc1312** (`VICTORY_QUAD_GUARD`), **TreXito** (warm leaves out only pipelines the compiler crashed or hung on), **coil111** (a stale frame number keeps the wait budget), **nullish-cat** (vkd3d: descriptor copies from sources with no cached tag), **itsachudknocklife** (`VICTORY_LOD_SCALE`, `VICTORY_SMALL_CULL`, `VICTORY_VEHICLE_LOD_BIAS`, from ToLIManl/VIctory-Hydra and American Victory through anoyarou/VIctory-RDNA4-linux), **Luniiya** (pipeline cache writes no longer wait on the disk during play), **Bushyon** (small device-local buffers placed together, `VICTORY_CARD_POOL`), **Spel0** (`VICTORY_AMBIENT_ALPHA`: the light of dust and smoke indoors bounded, after KyleS98/VIctory-Neo and ProjectLeonida/mandy), **Arvi23** (`VICTORY_AUDIO_RT`: the title's audio threads at real-time priority), **victorizando-byte** (a texture whose writes nothing watches is not read back from the card every frame), **kyle41313** (`VICTORY_KILL_CONTINUE`, `VICTORY_GLASS_DITHER_OFF`, `VICTORY_GLASS_DIRT_OPACITY`: the house windows' lines, stripes and drips), **Ekabusto** (the title's Opus packets decoded on a thread of their connection, as the console's decoder runs beside the CPU), **hnpf** (keyboard and mouse: the radial wheel with the mouse and the scroll wheel, R and F in the wheel, scope zoom, the plane's controls, the left trigger, the arrow keys as the D-pad).
+- **Ported from [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem)** (2 Dec 2026), each under its author: **psy** (the BC7 table read as BCPack.dll reads it), an author committing as Unverified (`VICTORY_KEEP_GPU_WRITTEN`: a GPU copy's levels kept from later uploads), **ramc1312** (`VICTORY_QUAD_GUARD`), **TreXito** (warm leaves out only pipelines the compiler crashed or hung on), **coil111** (a stale frame number keeps the wait budget), **nullish-cat** (vkd3d: descriptor copies from sources with no cached tag), **itsachudknocklife** (`VICTORY_LOD_SCALE`, `VICTORY_SMALL_CULL`, `VICTORY_VEHICLE_LOD_BIAS`, from ToLIManl/VIctory-Hydra and American Victory through anoyarou/VIctory-RDNA4-linux), **Luniiya** (pipeline cache writes no longer wait on the disk during play), **Bushyon** (small device-local buffers placed together, `VICTORY_CARD_POOL`), **Spel0** (`VICTORY_AMBIENT_ALPHA`: the light of dust and smoke indoors bounded, after KyleS98/VIctory-Neo and ProjectLeonida/mandy), **Arvi23** (`VICTORY_AUDIO_RT`: the title's audio threads at real-time priority), **victorizando-byte** (a texture whose writes nothing watches is not read back from the card every frame), **kyle41313** (`VICTORY_KILL_CONTINUE`, `VICTORY_GLASS_DITHER_OFF`, `VICTORY_GLASS_DIRT_OPACITY`: the house windows' lines, stripes and drips), **Ekabusto** (the title's Opus packets decoded on a thread of their connection, as the console's decoder runs beside the CPU), **hnpf** (keyboard and mouse: the radial wheel with the mouse and the scroll wheel, R and F in the wheel, scope zoom, the plane's controls, the left trigger, the arrow keys as the D-pad), **Luniiya** (`VICTORY_LATE_FENCE`: a queue's wait on a fence whose signal is already in the line goes on behind it; the shadow, volumetric, foliage and world LOD switches), **Felipe Barbosa do Nascimento** (`VICTORY_WARM_JOBS`, and no disk sync per prepared pipeline), **Jojonobody2** (a log line for every frame of 50 ms or more; the legacy multiply in the form Mesa makes one instruction of), **Deyvide Guilherme** (staging pieces reused after 250 ms), **Tommie Hansen** (no texture read or hash for an upload earlier copies cover whole), **Erik** (directory and records loads marked pure for the translator's reuse), **goldfishdev** (a legacy mad's zero addend comes out +0).
 - **Skrills68** ([Skrills68/Valhalla-xmem](https://github.com/Skrills68/Valhalla-xmem) 23c507b25): mouse look (`VICTORY_KBM_PC`), the pad dead zone and scripted keys in release builds.
 - [fxceless/victory-fork](https://github.com/fxceless/victory-fork) c36971b2, [DexNom/VIctory](https://github.com/DexNom/VIctory) bc3cd4b0, [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD) 18e57db8, victory-amd 4436f8f1: the fixes named after them in the code.
 - [XCL](https://github.com/ivall/xcl) by **ivall**: emulation of the console CPU's instructions a PC may lack (`crates/victory-loader/src/console_insn*.rs`; see License).

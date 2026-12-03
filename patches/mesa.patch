@@ -198,7 +198,7 @@ index 0000000..e2ad936
 +
 +#endif
 diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
-index ea78270..b00ccdc 100644
+index ea78270..4502cd0 100644
 --- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
 +++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
 @@ -22,8 +22,10 @@
@@ -212,7 +212,7 @@ index ea78270..b00ccdc 100644
  #include "util/u_atomic.h"
  #include "util/u_math.h"
  #include "util/u_memory.h"
-@@ -348,6 +350,1062 @@ radv_amdgpu_global_bo_list_del(struct radv_amdgpu_winsys *ws, struct radv_amdgpu
+@@ -348,6 +350,1081 @@ radv_amdgpu_global_bo_list_del(struct radv_amdgpu_winsys *ws, struct radv_amdgpu
     u_rwlock_wrunlock(&ws->global_bo_list.lock);
  }
  
@@ -335,6 +335,10 @@ index ea78270..b00ccdc 100644
 +      um->bos = bos;
 +      um->bo_capacity = capacity;
 +   }
++   if (!um->bo_count)
++      um->bo_owner = ws;
++   else if (um->bo_owner != ws)
++      um->bo_owner = NULL;
 +   um->bos[um->bo_count++] = bo;
 +   bo->um_listed = true;
 +   bo->um_ws = ws;
@@ -352,6 +356,8 @@ index ea78270..b00ccdc 100644
 +   for (uint32_t i = um->bo_count; i > 0; i--) {
 +      if (um->bos[i - 1] == bo) {
 +         um->bos[i - 1] = um->bos[--um->bo_count];
++         if (um->bo_count <= 1)
++            um->bo_owner = um->bo_count ? um->bos[0]->um_ws : NULL;
 +         break;
 +      }
 +   }
@@ -371,7 +377,9 @@ index ea78270..b00ccdc 100644
 +{
 +   struct radv_amdgpu_um *um = ws->um;
 +
-+   if (!um)
++   /* The submitter holds bo_lock for reading. If all entries belong to
++    * this winsys, the loop below would skip every entry. */
++   if (!um || um->bo_owner == ws)
 +      return num;
 +
 +   for (uint32_t i = 0; i < um->bo_count && num < max; i++) {
@@ -631,6 +639,8 @@ index ea78270..b00ccdc 100644
 +      if (start <= last->end && end >= last->start) {
 +         last->start = MIN2(last->start, start);
 +         last->end = MAX2(last->end, end);
++         if (um->dirty_count > 1 && last[-1].start > last->start)
++            um->dirty_unsorted = true;
 +         return true;
 +      }
 +   }
@@ -644,6 +654,8 @@ index ea78270..b00ccdc 100644
 +      um->dirty_capacity = capacity;
 +   }
 +
++   if (um->dirty_count && um->dirty[um->dirty_count - 1].start > start)
++      um->dirty_unsorted = true;
 +   um->dirty[um->dirty_count].start = start;
 +   um->dirty[um->dirty_count].end = end;
 +   p_atomic_set(&um->dirty_count, um->dirty_count + 1);
@@ -658,10 +670,9 @@ index ea78270..b00ccdc 100644
 +}
 +
 +static void
-+radv_amdgpu_um_shown_drop(struct radv_amdgpu_um *um, uint64_t start, uint64_t end)
++radv_amdgpu_um_shown_drop(struct radv_amdgpu_um *um, struct radv_amdgpu_um_alias *shown,
++                          uint64_t start, uint64_t end)
 +{
-+   struct radv_amdgpu_um_alias *shown = radv_amdgpu_um_tree_first(&um->shown, start, end);
-+
 +   while (shown) {
 +      struct radv_amdgpu_um_alias *next = radv_amdgpu_um_next_overlap(shown, end);
 +      const uint64_t shown_end = shown->start + shown->size;
@@ -695,15 +706,16 @@ index ea78270..b00ccdc 100644
 +                    struct radv_amdgpu_winsys_bo *bo, uint64_t bo_offset)
 +{
 +   uint64_t at = from;
++   struct radv_amdgpu_um_alias *shown = at < to ? radv_amdgpu_um_tree_first(&um->shown, at, to) : NULL;
 +
 +   while (at < to) {
-+      struct radv_amdgpu_um_alias *shown = radv_amdgpu_um_tree_first(&um->shown, at, to);
 +      const uint64_t offset = bo_offset + (at - from);
 +      uint64_t stop = to;
 +
 +      if (shown && shown->start <= at && shown->bo == bo && shown->bo_offset + (at - shown->start) == offset) {
 +         at = MIN2(to, shown->start + shown->size);
 +         um->counts[1]++;
++         shown = at < to ? radv_amdgpu_um_next_overlap(shown, to) : NULL;
 +         continue;
 +      }
 +
@@ -714,7 +726,10 @@ index ea78270..b00ccdc 100644
 +         }
 +      }
 +
-+      radv_amdgpu_um_shown_drop(um, at, stop);
++      /* The first overlap for [at, to) is also first for [at, stop)
++       * whenever it starts before stop. The tree has not changed. */
++      if (shown && shown->start < stop)
++         radv_amdgpu_um_shown_drop(um, shown, at, stop);
 +      if (!radv_amdgpu_um_mirrors_update(ws, um, at, stop - at, bo, offset)) {
 +         struct radv_amdgpu_um_alias *made = calloc(1, sizeof(*made));
 +         if (made) {
@@ -728,13 +743,15 @@ index ea78270..b00ccdc 100644
 +      }
 +      um->counts[0]++;
 +      at = stop;
++      /* Updating the mappings can remove the cached node. */
++      shown = at < to ? radv_amdgpu_um_tree_first(&um->shown, at, to) : NULL;
 +   }
 +}
 +
 +static void
 +radv_amdgpu_um_blank(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_um *um, uint64_t start, uint64_t end)
 +{
-+   radv_amdgpu_um_shown_drop(um, start, end);
++   radv_amdgpu_um_shown_drop(um, radv_amdgpu_um_tree_first(&um->shown, start, end), start, end);
 +   for (unsigned i = 0; i < um->arena_count; ++i) {
 +      const uint64_t from = MAX2(start, um->arena_ranges[i].start);
 +      const uint64_t to = MIN2(end, um->arena_ranges[i].end);
@@ -854,7 +871,8 @@ index ea78270..b00ccdc 100644
 +   if (!count)
 +      return;
 +
-+   qsort(um->dirty, count, sizeof(*um->dirty), radv_amdgpu_um_range_cmp);
++   if (um->dirty_unsorted)
++      qsort(um->dirty, count, sizeof(*um->dirty), radv_amdgpu_um_range_cmp);
 +
 +   start = um->dirty[0].start;
 +   end = um->dirty[0].end;
@@ -869,6 +887,7 @@ index ea78270..b00ccdc 100644
 +   }
 +   radv_amdgpu_um_flush_range(ws, um, start, end);
 +
++   um->dirty_unsorted = false;
 +   p_atomic_set(&um->dirty_count, 0);
 +}
 +
@@ -1275,7 +1294,7 @@ index ea78270..b00ccdc 100644
  static void
  radv_amdgpu_winsys_virtual_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo)
  {
-@@ -355,6 +1413,11 @@ radv_amdgpu_winsys_virtual_bo_destroy(struct radeon_winsys *_ws, struct radeon_w
+@@ -355,6 +1432,11 @@ radv_amdgpu_winsys_virtual_bo_destroy(struct radeon_winsys *_ws, struct radeon_w
     struct radv_amdgpu_winsys_bo *bo = radv_amdgpu_winsys_bo(_bo);
     int r;
  
@@ -1287,7 +1306,7 @@ index ea78270..b00ccdc 100644
     r = radv_amdgpu_virtual_bo_clear_mapping(ws, bo);
     if (r) {
        fprintf(stderr, "radv/amdgpu: Failed to clear a PRT VA region (%d).\n", r);
-@@ -377,6 +1440,8 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
+@@ -377,6 +1459,8 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
        return;
     }
  
@@ -1296,7 +1315,7 @@ index ea78270..b00ccdc 100644
     if (bo->cpu_map)
        munmap(bo->cpu_map, bo->base.size);
  
-@@ -815,6 +1880,11 @@ radv_amdgpu_winsys_bo_from_ptr(struct radeon_winsys *_ws, void *pointer, uint64_
+@@ -815,6 +1899,11 @@ radv_amdgpu_winsys_bo_from_ptr(struct radeon_winsys *_ws, void *pointer, uint64_
      */
     *out_bo = NULL;
  
@@ -1308,7 +1327,7 @@ index ea78270..b00ccdc 100644
     bo = CALLOC_STRUCT(radv_amdgpu_winsys_bo);
     if (!bo)
        return VK_ERROR_OUT_OF_HOST_MEMORY;
-@@ -1212,7 +2282,7 @@ radv_amdgpu_winsys_bo_make_resident(struct radeon_winsys *_ws, struct radeon_win
+@@ -1212,7 +2301,7 @@ radv_amdgpu_winsys_bo_make_resident(struct radeon_winsys *_ws, struct radeon_win
     /* Do not add the BO to the global list if it's a local BO because the
      * kernel maintains a list for us.
      */
@@ -1317,7 +1336,7 @@ index ea78270..b00ccdc 100644
        return VK_SUCCESS;
  
     /* Do not add the BO twice to the global list if the allbos debug
-@@ -1324,6 +2394,8 @@ radv_amdgpu_bo_init_functions(struct radv_amdgpu_winsys *ws)
+@@ -1324,6 +2413,8 @@ radv_amdgpu_bo_init_functions(struct radv_amdgpu_winsys *ws)
     ws->base.buffer_virtual_bind = radv_amdgpu_winsys_bo_virtual_bind;
     ws->base.buffer_get_flags_from_fd = radv_amdgpu_bo_get_flags_from_fd;
     ws->base.buffer_make_resident = radv_amdgpu_winsys_bo_make_resident;
@@ -1451,7 +1470,7 @@ index 8d06821..7ded882 100644
  
     ws->chain_ib = !BITSET_TEST(debug_flags, RADV_DEBUG_NO_IB_CHAINING);
 diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h
-index bf1236b..ea3f678 100644
+index bf1236b..655f3b1 100644
 --- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h
 +++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h
 @@ -13,6 +13,7 @@
@@ -1462,7 +1481,7 @@ index bf1236b..ea3f678 100644
  #include "util/rwlock.h"
  #include "util/simple_mtx.h"
  #include "ac_gpu_info.h"
-@@ -37,6 +38,41 @@ struct radv_amdgpu_alloc_tracker {
+@@ -37,6 +38,44 @@ struct radv_amdgpu_alloc_tracker {
     uint32_t refcount;
  };
  
@@ -1483,11 +1502,14 @@ index bf1236b..ea3f678 100644
 +   uint64_t space_end;
 +   struct u_rwlock bo_lock;
 +   struct radv_amdgpu_winsys_bo **bos;
++   /* A known common owner for all listed BOs, protected by bo_lock. */
++   struct radv_amdgpu_winsys *bo_owner;
 +   uint32_t bo_count;
 +   uint32_t bo_capacity;
 +   struct radv_amdgpu_um_range *dirty;
 +   uint32_t dirty_count;
 +   uint32_t dirty_capacity;
++   bool dirty_unsorted; /* Protected by lock, like the range array. */
 +   bool arena_requested;
 +   amdgpu_va_handle arena_handle;
 +   uint64_t arena_va;
@@ -1504,7 +1526,7 @@ index bf1236b..ea3f678 100644
  struct radv_amdgpu_winsys {
     struct radeon_winsys base;
     ac_drm_device *dev;
-@@ -53,6 +89,7 @@ struct radv_amdgpu_winsys {
+@@ -53,6 +92,7 @@ struct radv_amdgpu_winsys {
     uint64_t perftest;
  
     struct radv_amdgpu_alloc_tracker *alloc_tracker;

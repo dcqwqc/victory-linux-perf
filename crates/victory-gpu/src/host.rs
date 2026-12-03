@@ -2479,6 +2479,9 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// The prefix of the append-only by-address copies already refreshed
+    /// with their directory since the last write to title memory.
+    address_copies: Option<usize>,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -2540,10 +2543,21 @@ impl Deferred {
         self.uploads.push(buffer);
     }
 
+    fn refresh(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        if self.refreshed.insert(key) {
+            // Title memory in place is read by the card where it is.
+            if shadow.in_place() {
+                crate::um::lazy::want(address, len);
+            }
+            self.copies.push(Step::Refresh(shadow.clone(), address, len));
+        }
+    }
     /// The steps recorded last write title memory: what was brought up to
     /// date before them is not any more.
     fn title_written(&mut self) {
         self.refreshed.clear();
+        self.address_copies = None;
         self.gpu_written.clear();
         self.filled.clear();
     }
@@ -3524,6 +3538,21 @@ pub(crate) fn late_signal(
     LINE_MOVED.notify_one();
     RELAY_MOVED.notify_one();
     Ok(())
+}
+
+/// Whether `fence` will reach `value` once the flights already sent to the
+/// host queue have run (`VICTORY_LATE_FENCE=1`). On a single FIFO host queue,
+/// a waiting queue can submit right behind the in-flight signal without
+/// stalling the sender thread for the GPU to drain.
+pub(crate) fn late_fence_met(fence: usize, value: u64) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_LATE_FENCE").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    let line = line();
+    line.line
+        .iter()
+        .any(|item| matches!(item, Late::Signal(f, v) if f.as_this() as usize == fence && *v >= value))
 }
 
 /// A queue stands at `wait`, which memory does not meet now ([`late`]):
@@ -7706,17 +7735,28 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        self.deferred().refresh(shadow, address, len);
+    }
+
+    /// Schedules the directory and any new by-address copies in the same
+    /// order as individual refreshes. The directory and existing entries
+    /// stay the same as the by-address table grows.
+    pub(crate) fn refresh_address_copies(
+        &self,
+        directory: &std::sync::Arc<crate::shadow::Shadow>,
+        copies: &[std::sync::Arc<crate::shadow::Shadow>],
+    ) {
         let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.refreshed.insert(key) {
-            // Title memory in place is read by the card where it is.
-            if shadow.in_place() {
-                crate::um::lazy::want(address, len);
-            }
-            deferred
-                .copies
-                .push(Step::Refresh(shadow.clone(), address, len));
+        let first = deferred.address_copies.unwrap_or(0);
+        if deferred.address_copies.is_none() {
+            let (start, len) = directory.span();
+            deferred.refresh(directory, start as usize, len as usize);
         }
+        for shadow in &copies[first..] {
+            let (start, len) = shadow.span();
+            deferred.refresh(shadow, start as usize, len as usize);
+        }
+        deferred.address_copies = Some(copies.len());
     }
 
     /// Shaders of the list write `[address, address + len)` of a buffer's
@@ -8330,7 +8370,7 @@ impl HostList {
                     continue;
                 }
                 Step::Texture(upload) => {
-                    if batch.texture_due(&upload.staging) {
+                    if upload.needs_refresh(0) && batch.texture_due(&upload.staging) {
                         batch.due.push(upload.staging.clone());
                     }
                     textures.push(upload.clone());
@@ -8714,18 +8754,18 @@ struct ListFront {
     copies: Vec<(usize, usize, usize, bool)>,
     /// A copy the list refreshes, by address.
     shadows: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>)>,
-    /// The textures to bring up to date, in order.
-    textures: Vec<std::sync::Arc<crate::texture::Staging>>,
+    /// The texture steps to consider, in order.
+    textures: Vec<usize>,
 }
 
 /// A list's steps as [`front_spans`] takes them, folded per copy
 /// ([`ListFront`]).
 fn list_front(steps: &[Step], textures: bool) -> ListFront {
     let mut shadows: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>)> = Vec::new();
-    let mut staged: Vec<std::sync::Arc<crate::texture::Staging>> = Vec::new();
+    let mut staged = Vec::new();
     let mut refreshed: ByCopy<()> = ByCopy::default();
     let slim = close_refresh_plan();
-    let touches = steps.iter().filter_map(|step| match step {
+    let touches = steps.iter().enumerate().filter_map(|(i, step)| match step {
         Step::Refresh(shadow, ..) if slim && shadow.in_place() => None,
         Step::Refresh(shadow, from, len) => {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
@@ -8735,8 +8775,8 @@ fn list_front(steps: &[Step], textures: bool) -> ListFront {
             Some(Touch::Refresh(key, *from, *from + *len))
         }
         Step::GpuWrite(shadow, ..) => Some(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
-        Step::Texture(upload) if textures => {
-            staged.push(upload.staging.clone());
+        Step::Texture(_) if textures => {
+            staged.push(i);
             None
         }
         _ => None,
@@ -9079,6 +9119,19 @@ impl Batch {
         self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
     }
 
+    fn plan_texture(
+        &mut self,
+        upload: &crate::texture::PreludeUpload,
+        earlier: &ByCopy<u64>,
+        due: &mut Vec<std::sync::Arc<crate::texture::Staging>>,
+    ) {
+        let copy = std::sync::Arc::as_ptr(&upload.copy) as usize;
+        let written = earlier.get(&copy).copied().unwrap_or(0);
+        if upload.needs_refresh(written) && self.texture_due(&upload.staging) {
+            due.push(upload.staging.clone());
+        }
+    }
+
     /// Before a step that writes title memory: pending refreshes are done
     /// first, and textures are checked again after it.
     fn title_written(&mut self) {
@@ -9092,16 +9145,27 @@ impl Batch {
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
         let mut planning = crate::timeline::span("refreshes in front: the steps gathered");
         let mut due = Vec::new();
+        let mut earlier: ByCopy<u64> = ByCopy::default();
+        let remember = |deferred: &Deferred, earlier: &mut ByCopy<u64>| {
+            // These copies run in the body, after this list's uploads.
+            for (copy, written) in &deferred.copied_into {
+                *earlier.entry(std::sync::Arc::as_ptr(copy) as usize).or_default() |= written;
+            }
+        };
         if close_refresh_plan() {
             let fronts: Option<Vec<_>> = runs.iter().map(|list| {
                 let d = list.deferred();
                 d.closed_front.as_ref().filter(|f| f.length == d.copies.len()).cloned()
             }).collect();
             if let Some(fronts) = fronts {
-                for closed in &fronts {
-                    for staging in &closed.front.textures {
-                        if self.texture_due(staging) { due.push(staging.clone()); }
+                for (list, closed) in runs.iter().zip(&fronts) {
+                    let deferred = list.deferred();
+                    for &i in &closed.front.textures {
+                        if let Some(Step::Texture(upload)) = deferred.copies.get(i) {
+                            self.plan_texture(upload, &earlier, &mut due);
+                        }
                     }
+                    remember(&deferred, &mut earlier);
                 }
                 planning.next("refreshes in front: the spans");
                 let spans = join_fronts(fronts.iter().map(|f| &f.front), parts);
@@ -9137,12 +9201,14 @@ impl Batch {
             drop(lists);
             planning.next("refreshes in front: the spans");
             let fronts: Vec<ListFront> = fronts.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default()).collect();
-            for front in &fronts {
-                for staging in &front.textures {
-                    if self.texture_due(staging) {
-                        due.push(staging.clone());
+            for (list, front) in runs.iter().zip(&fronts) {
+                let deferred = list.deferred();
+                for &i in &front.textures {
+                    if let Some(Step::Texture(upload)) = deferred.copies.get(i) {
+                        self.plan_texture(upload, &earlier, &mut due);
                     }
                 }
+                remember(&deferred, &mut earlier);
             }
             let spans = join_fronts(fronts.iter(), parts);
             self.refresh_spans(spans, due, planning);
@@ -9154,8 +9220,9 @@ impl Batch {
             if parts.contains(&n) {
                 touches.push(Touch::Part);
             }
+            let deferred = list.deferred();
             let mut last = 0;
-            for step in &list.deferred().copies {
+            for step in &deferred.copies {
                 match step {
                     Step::Refresh(shadow, at, len) => {
                         let key = std::sync::Arc::as_ptr(shadow) as usize;
@@ -9166,14 +9233,11 @@ impl Batch {
                         touches.push(Touch::Refresh(key, *at, *at + *len));
                     }
                     Step::GpuWrite(shadow, ..) => touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
-                    Step::Texture(upload) if wide_textures() => {
-                        if self.texture_due(&upload.staging) {
-                            due.push(upload.staging.clone());
-                        }
-                    }
+                    Step::Texture(upload) if wide_textures() => self.plan_texture(upload, &earlier, &mut due),
                     _ => {}
                 }
             }
+            remember(&deferred, &mut earlier);
         }
         planning.next("refreshes in front: the spans");
         let spans: Vec<_> = front_spans(touches.into_iter())
@@ -10084,6 +10148,7 @@ impl Meter {
         {
             self.copy_stats_frames += 1;
         }
+        long_frame();
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
@@ -10131,6 +10196,10 @@ impl Meter {
             crate::descriptor::sync_line(frames);
             write_pages::line(frames);
             late_line(frames);
+            #[cfg(feature = "diagnostics")]
+            crate::resource::placed_lock_line();
+            #[cfg(feature = "diagnostics")]
+            crate::texture::staging_lock_line();
             crate::queue::behind_line(frames);
             card_clock_line(frames, ms);
             upq::line(frames);
@@ -12287,3 +12356,41 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+/// A frame that took 50 ms or more from the present before it, with what
+/// its own time went to (counters the second's line takes and clears are
+/// read here as they stand: a frame across that take shows less): to find
+/// what the hitches are, by the lines around them.
+fn long_frame() {
+    static LAST: Mutex<Option<(crate::clock::Instant, [u64; 6])>> = Mutex::new(None);
+    static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::clock::Instant::now();
+    let counts = [
+        SUBMISSION_US[0].load(Ordering::Relaxed),
+        SUBMISSION_US[1].load(Ordering::Relaxed),
+        PREPARING[0].load(Ordering::Relaxed),
+        PREPARING[1].load(Ordering::Relaxed),
+        PREPARING[2].load(Ordering::Relaxed),
+        PREPARING[3].load(Ordering::Relaxed),
+    ];
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, before)) = last.replace((now, counts)) {
+        let ms = now.duration_since(at).as_secs_f64() * 1000.0;
+        if ms >= 50.0 && TOLD.fetch_add(1, Ordering::Relaxed) < 5000 {
+            let d: Vec<u64> = counts
+                .iter()
+                .zip(before)
+                .map(|(&c, b)| if c >= b { c - b } else { c })
+                .collect();
+            tracing::info!(
+                ms = format_args!("{ms:.2}"),
+                preparing_ms = format_args!("{:.2}", d[0] as f64 / 1000.0),
+                gpu_wait_ms = format_args!("{:.2}", d[1] as f64 / 1000.0),
+                copy_ms = format_args!("{:.2}", d[2] as f64 / 1000.0),
+                copy_mb = format_args!("{:.2}", d[3] as f64 / 1e6),
+                texture_ms = format_args!("{:.2}", d[4] as f64 / 1000.0),
+                texture_mb = format_args!("{:.2}", d[5] as f64 / 1e6),
+                "long frame"
+            );
+        }
+    }
+}

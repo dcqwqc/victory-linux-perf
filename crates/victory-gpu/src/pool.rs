@@ -96,6 +96,23 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
 /// a heap piece is reused or a 64 MiB heap block is retired).
 const REST: u64 = 5000;
 
+/// Milliseconds a [`STAGING`] piece rests: [`REST`], unless
+/// `VICTORY_STAGING_REST_MS=<ms>` asks for a shorter quarantine (xmem pull
+/// request #279 used 250: staging pieces are returned after their upload
+/// copies have completed, so upload-heap blocks are reused sooner, with less
+/// temporary GTT held during streaming bursts). Off by default: with 250 the
+/// camera sweep had more frames of 100 ms or more (2026-12-03).
+fn staging_rest() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_STAGING_REST_MS").ok().and_then(|v| v.trim().parse().ok()).map_or(REST, |ms: u64| ms.min(REST))
+    })
+}
+
+fn rest() -> u64 {
+    REST
+}
+
 fn now() -> u64 {
     crate::host::now_ms()
 }
@@ -244,6 +261,8 @@ struct Pool<B> {
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
+    /// Quarantine duration in milliseconds before a returned piece can be reused.
+    rest_ms: fn() -> u64,
     /// No new block is asked for before this time after one was refused
     /// ([`Pool::grow`]).
     retry_growth_at: u64,
@@ -251,7 +270,11 @@ struct Pool<B> {
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
+        Self::with_rest(most, rest)
+    }
+
+    const fn with_rest(most: usize, rest_ms: fn() -> u64) -> Pool<B> {
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, rest_ms, retry_growth_at: 0 }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -365,7 +388,7 @@ impl<B: Clone> Pool<B> {
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
-        self.resting.push_back((now + REST, piece));
+        self.resting.push_back((now + (self.rest_ms)(), piece));
     }
 
     /// Makes the pieces that rested long enough free, and returns empty
@@ -420,7 +443,7 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(64));
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_rest(STAGING_KEPT, staging_rest));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -935,6 +958,32 @@ mod tests {
         assert!(pool.take(BLOCK, 65536, 30, make).is_none());
         let mut none: Pool<u32> = Pool::new(SPARE);
         assert!(none.take(65536, 65536, 0, || None).is_none());
+    }
+
+    /// A staging pool with a short rest (`VICTORY_STAGING_REST_MS`) uses a
+    /// piece given back again after it, a texture's only after [`REST`].
+    #[test]
+    fn staging_pieces_rest_shorter_than_textures() {
+        const SHORT: u64 = 250;
+        let mut next = 0u32;
+        let mut make = || {
+            next += 1;
+            Some(next)
+        };
+        let mut staging: Pool<u32> = Pool::with_rest(STAGING_KEPT, || SHORT);
+        let (first, _, _) = staging.take(1 << 20, 65536, 0, &mut make).unwrap();
+        let at = (first.block, first.start);
+        staging.give(first, 100);
+        let (early, _, _) = staging.take(1 << 20, 65536, 100 + SHORT - 1, &mut make).unwrap();
+        assert_ne!((early.block, early.start), at);
+        let (again, _, _) = staging.take(1 << 20, 65536, 100 + SHORT, &mut make).unwrap();
+        assert_eq!((again.block, again.start), at);
+        let mut textures: Pool<u32> = Pool::new(SPARE_KEPT);
+        let (piece, _, _) = textures.take(1 << 20, 65536, 0, &mut make).unwrap();
+        let at = (piece.block, piece.start);
+        textures.give(piece, 100);
+        let (early, _, _) = textures.take(1 << 20, 65536, 100 + SHORT, &mut make).unwrap();
+        assert_ne!((early.block, early.start), at);
     }
 
     #[test]

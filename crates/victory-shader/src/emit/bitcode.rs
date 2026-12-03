@@ -227,6 +227,9 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// Loads from immutable runtime tables (e.g. `records` metadata) that are
+    /// pure for the whole run of the shader.
+    pure_loads: std::collections::HashSet<u32>,
 }
 
 impl Module {
@@ -384,6 +387,12 @@ impl Module {
             && census::enabled()
         {
             self.tags.insert(i, tag);
+        }
+    }
+
+    pub fn mark_pure(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.pure_loads.insert(i);
         }
     }
 

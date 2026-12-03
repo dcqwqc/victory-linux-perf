@@ -2109,15 +2109,11 @@ fn room_percent() -> u64 {
 
 /// For the card accounting line ([`card_accounting`]): the title texture
 /// made for a view of memory at `address` with the resource description
-/// `desc`, if there is one ([`texture_at`] makes it; this does not).
+/// `desc`, if there is one ([`texture_at`] makes it; this does not, and
+/// waits for one being made, see [`placed_lookup`]).
 #[cfg(windows)]
 pub(crate) fn placed_known(address: u64, desc: &[u32; 14]) -> Option<This> {
-    // Without the filler words and with them: whichever `texture_at` keeps.
-    let mut key = *desc;
-    key[1] = 0;
-    key[13] = 0;
-    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    map.get(&(address, key)).or_else(|| map.get(&(address, *desc))).map(|&r| r as This)
+    placed_lookup(address, desc)
 }
 
 /// For the card accounting line: whether title texture `this` has a host
@@ -2754,6 +2750,8 @@ impl Drop for HostTexture {
 /// (never released), for the memory line.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn placed_textures() -> u64 {
+    // (Counts the textures `texture_at` is making this moment too, marked
+    // 0: a few at most.)
     PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
 }
 
@@ -3376,7 +3374,9 @@ pub(crate) extern "system" fn create_at_address(
 /// address, made the first time a draw reads one.
 /// The resource is kept for the run (views and lists name its address);
 /// its host texture is let go when nothing names it any more
-/// ([`let_go_idle`]) and made again on the next use.
+/// ([`let_go_idle`]) and made again on the next use. A value of 0 is a key
+/// [`texture_at`] is making outside the lock ([`PlacedMaking`]): not there
+/// yet for any reader.
 #[cfg(windows)]
 static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
@@ -3407,6 +3407,77 @@ pub(crate) fn placed_filler_kept() -> bool {
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn placed_filler_twins() -> u64 {
     PLACED_TWINS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// [`texture_at`]'s lock of [`PLACED_TEXTURES`] (diagnostics): calls that
+/// took it, µs waited for it and the most, µs held by a call that found its
+/// texture and how many did, µs held by one that made it and how many did,
+/// the most µs held, µs waited for another thread's making of the same
+/// texture, and calls whose making failed (a buffer takes no lock and is not
+/// counted).
+#[cfg(all(windows, feature = "diagnostics"))]
+static PLACED_LOCK: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+
+#[cfg(all(windows, feature = "diagnostics"))]
+const PLACED_FOUND: usize = 3;
+#[cfg(all(windows, feature = "diagnostics"))]
+const PLACED_MADE: usize = 5;
+#[cfg(all(windows, feature = "diagnostics"))]
+const PLACED_NONE: usize = 9;
+
+/// Notes one [`texture_at`] call in [`PLACED_LOCK`]: `asked` before the
+/// lock, `got` when it was held, `waited_for_making` the time spent waiting
+/// for another thread's making, `held` how long it held the lock (both
+/// times, for a making), `outcome` one of `PLACED_FOUND`, `PLACED_MADE`,
+/// `PLACED_NONE`.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn placed_lock_note(
+    asked: std::time::Instant,
+    got: std::time::Instant,
+    waited_for_making: std::time::Duration,
+    held: std::time::Duration,
+    outcome: usize,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let waited = got.duration_since(asked).as_micros() as u64;
+    let held = held.saturating_sub(waited_for_making).as_micros() as u64;
+    PLACED_LOCK[0].fetch_add(1, Relaxed);
+    PLACED_LOCK[1].fetch_add(waited, Relaxed);
+    PLACED_LOCK[2].fetch_max(waited, Relaxed);
+    PLACED_LOCK[7].fetch_max(held, Relaxed);
+    PLACED_LOCK[8].fetch_add(waited_for_making.as_micros() as u64, Relaxed);
+    if outcome == PLACED_NONE {
+        PLACED_LOCK[PLACED_NONE].fetch_add(1, Relaxed);
+    } else {
+        PLACED_LOCK[outcome].fetch_add(held, Relaxed);
+        PLACED_LOCK[outcome + 1].fetch_add(1, Relaxed);
+    }
+}
+
+/// The line of [`PLACED_LOCK`] since the last one, for the memory line.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn placed_lock_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let s: Vec<u64> = PLACED_LOCK.iter().map(|s| s.swap(0, Relaxed)).collect();
+    let per = |us: u64, n: u64| if n == 0 { 0.0 } else { us as f64 / n as f64 };
+    tracing::info!(
+        target: "victory_gpu::host",
+        "placed textures' lock (texture_at): {} calls; waited {:.1} ms in all, {:.1} ms at most; held by {} that found theirs \
+         {:.1} ms in all ({:.2} µs each), by {} that made theirs {:.1} ms in all ({:.0} µs each), {:.1} ms at most; \
+         {:.1} ms waiting for another thread's making of the same texture; {} made nothing",
+        s[0],
+        s[1] as f64 / 1e3,
+        s[2] as f64 / 1e3,
+        s[4],
+        s[3] as f64 / 1e3,
+        per(s[3], s[4]),
+        s[6],
+        s[5] as f64 / 1e3,
+        per(s[5], s[6]),
+        s[7] as f64 / 1e3,
+        s[8] as f64 / 1e3,
+        s[9],
+    );
 }
 
 /// Width, height and format of texture `this` (`None` for a buffer), for
@@ -3459,12 +3530,7 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
 /// frame listing, which must not count as a use).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
-    let mut key = *desc;
-    key[1] = 0;
-    key[13] = 0;
-    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    let found = map.get(&(address, key)).or_else(|| map.get(&(address, *desc)))?;
-    Some(*found as This)
+    placed_lookup(address, desc)
 }
 
 /// From which level on the title texture's host copy was filled, and from
@@ -3477,8 +3543,72 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
     copy.upload_stamp.matches(after, crate::host::submissions().1).then_some((first, digest))
 }
 
+/// Told when a texture of [`PLACED_TEXTURES`] that was being made is there,
+/// or its making failed ([`texture_at`]).
+#[cfg(windows)]
+static PLACED_MADE_NOW: std::sync::Condvar = std::sync::Condvar::new();
+
+/// The texture [`texture_at`] keeps for `address` and `desc`, under the key
+/// without the filler words or else with them, never made here. A texture
+/// being made (marked 0) is waited for, as these readers once waited for the
+/// lock its making held.
+#[cfg(windows)]
+fn placed_lookup(address: u64, desc: &[u32; 14]) -> Option<This> {
+    let mut key = *desc;
+    key[1] = 0;
+    key[13] = 0;
+    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        match map.get(&(address, key)).or_else(|| map.get(&(address, *desc))) {
+            Some(&0) => map = PLACED_MADE_NOW.wait(map).unwrap_or_else(|e| e.into_inner()),
+            found => return found.map(|&r| r as This),
+        }
+    }
+}
+
+/// A key of [`PLACED_TEXTURES`] that this thread marked as being made
+/// (value 0): unless [`Self::publish`] put the texture there, dropping it
+/// takes the mark away (a failed or unwound making), so that no thread
+/// waits for it forever.
+#[cfg(windows)]
+struct PlacedMaking((u64, [u32; 14]));
+
+#[cfg(windows)]
+impl PlacedMaking {
+    /// Puts the made texture `this` in its place and wakes the threads that
+    /// wait for it.
+    fn publish(self, this: This) {
+        PLACED_TEXTURES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(self.0, this as usize);
+        std::mem::forget(self);
+        PLACED_MADE_NOW.notify_all();
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PlacedMaking {
+    fn drop(&mut self) {
+        let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(&self.0) == Some(&0) {
+            map.remove(&self.0);
+        }
+        drop(map);
+        PLACED_MADE_NOW.notify_all();
+    }
+}
+
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
+///
+/// The making happens outside [`PLACED_TEXTURES`]'s lock: made under it, a
+/// making that took long held up every thread that looked up any placed
+/// texture. The key is marked as being made first, so it is made once and
+/// threads that ask for it then wait for that making; the texture is put in
+/// the table only after [`crate::texture::placed_in_host_written`],
+/// [`placed_inside_target`] and its `placed` mark, so no thread finds it
+/// half made.
 #[cfg(windows)]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // Words 1 and 13 of the description are the filler of its layout
@@ -3495,9 +3625,8 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         key[13] = 0;
     }
     let desc = &key;
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
-    // the log: `placed_filler_twins`).
+    // the log: `placed_filler_twins`). Its own lock: it needs no other.
     #[cfg(feature = "diagnostics")]
     if raw != key {
         let mut seen = PLACED_RAW.lock().unwrap_or_else(|e| e.into_inner());
@@ -3513,14 +3642,47 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             }
         }
     }
-    if let Some(&r) = map.get(&(address, *desc)) {
-        return Some(r as This);
-    }
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     if d.dimension == BUFFER {
+        // (Never in the table: only textures are made into it.)
         return None;
     }
+    let at = (address, *desc);
+    #[cfg(feature = "diagnostics")]
+    let asked = std::time::Instant::now();
+    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    let got = std::time::Instant::now();
+    #[cfg(feature = "diagnostics")]
+    let mut waited_for_making = std::time::Duration::ZERO;
+    let making = loop {
+        match map.get(&at) {
+            Some(&0) => {
+                // Another thread is making it: wait until it is there (or
+                // its making failed and the mark is gone).
+                #[cfg(feature = "diagnostics")]
+                let waiting = std::time::Instant::now();
+                map = PLACED_MADE_NOW.wait(map).unwrap_or_else(|e| e.into_inner());
+                #[cfg(feature = "diagnostics")]
+                {
+                    waited_for_making += waiting.elapsed();
+                }
+            }
+            Some(&r) => {
+                #[cfg(feature = "diagnostics")]
+                placed_lock_note(asked, got, waited_for_making, got.elapsed(), PLACED_FOUND);
+                return Some(r as This);
+            }
+            None => {
+                map.insert(at, 0);
+                break PlacedMaking(at);
+            }
+        }
+    };
+    #[cfg(feature = "diagnostics")]
+    let mut held = got.elapsed();
+    drop(map);
     let mut out = std::ptr::null();
     let made = create_at_address(
         std::ptr::null(),
@@ -3532,15 +3694,25 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         &mut out,
     );
     if made != S_OK {
+        // (`making` drops here: the mark goes and the waiters wake.)
+        #[cfg(feature = "diagnostics")]
+        placed_lock_note(asked, got, waited_for_making, held, PLACED_NONE);
         return None;
     }
-    map.insert((address, *desc), out as usize);
     crate::texture::placed_in_host_written(address, desc);
     placed_inside_target(address, out);
     resource(out)
         .host
         .placed
         .store(true, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    let publishing = std::time::Instant::now();
+    making.publish(out);
+    #[cfg(feature = "diagnostics")]
+    {
+        held += publishing.elapsed();
+        placed_lock_note(asked, got, waited_for_making, held, PLACED_MADE);
+    }
     Some(out)
 }
 

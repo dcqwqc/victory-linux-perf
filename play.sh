@@ -15,6 +15,28 @@ settings=(
   "VICTORY_NATIVE_INPUT=0|run.sh's native keyboard and mouse mode off (mouse look needs it off)"
   "VICTORY_ONE_PAD=1|keyboard, mouse and any pad act as one pad (run.sh: one device each)"
 )
+# DETAIL=<preset>: the title's detail switches (#211 and the LOD switches), from the
+# measured stacks of pull request #211 (RX 7800 XT, 1080p, outdoor spawn):
+#   high   ~31 ms a frame there (stock ~49 with ray tracing), fewer distant models
+#   medium its "balanced engine stack": the best 1% lows there
+#   low    its "max engine stack"
+#   lowest every switch at its minimum (26 ms against 46 here, distant detail gone)
+detail() {
+  case "$1" in
+    ''|stock) ;;
+    high) printf '%s\n' VICTORY_LOD_SCALE=0.35 VICTORY_SMALL_CULL=2.5 VICTORY_VEHICLE_LOD_BIAS=0.5;;
+    medium) printf '%s\n' VICTORY_LOD_SCALE=0.10 VICTORY_SMALL_CULL=12 VICTORY_VEHICLE_LOD_BIAS=2.5 \
+      VICTORY_LOW_SHADOWS=1024 VICTORY_SHADOW_CASCADES=2 VICTORY_WORLD_DIST_SCALE=0.45;;
+    low) printf '%s\n' VICTORY_LOD_SCALE=0.05 VICTORY_SMALL_CULL=16 VICTORY_VEHICLE_LOD_BIAS=4 \
+      VICTORY_LOW_SHADOWS=512 VICTORY_SHADOW_CASCADES=1 VICTORY_WORLD_DIST_SCALE=0.25;;
+    lowest) printf '%s\n' VICTORY_LOD_SCALE=0.05 VICTORY_SMALL_CULL=128 VICTORY_VEHICLE_LOD_BIAS=4 \
+      VICTORY_LOW_SHADOWS=512 VICTORY_SHADOW_CASCADES=1 VICTORY_SHADOW_DIST=low VICTORY_GRASS_SHADOWS=0 \
+      VICTORY_SHADOW_EXTRAS=0 VICTORY_LOW_VOLUMETRIC=1 VICTORY_VOLUMETRIC_QUALITY=0 VICTORY_TREE_TESS=0 \
+      VICTORY_TREE_QUALITY=0 VICTORY_FOLIAGE_TIER=0 VICTORY_TESS_LOW=1 VICTORY_ITER_TIER=0 \
+      VICTORY_WORLD_DIST_SCALE=0.05;;
+    *) return 1;;
+  esac
+}
 usage() {
   cat <<'EOF'
 Usage: ./play.sh [-h | --help] [VAR=value ...]
@@ -25,6 +47,9 @@ run.conf is read as for ./run.sh; the arguments win over it.
 
 Options:
   -h, --help    print this help and exit
+  DETAIL=<preset>  the title's detail: stock (the default), high, medium, low
+                or lowest (the presets at the top of play.sh); a VAR=value
+                argument still overrides one switch of it
 
 Settings:
 EOF
@@ -68,11 +93,15 @@ The first start after a new build or driver checks the shader translations
 and makes the pipelines again (a few minutes) before the menus.
 EOF
 }
+preset=${DETAIL:-}
 for a in "$@"; do
   case "$a" in
     -h|--help) usage; exit 0;;
+    DETAIL=*) preset=${a#DETAIL=};;
     *=*) ;;
     *) echo "play.sh: not VAR=value: $a (./play.sh --help)" >&2; exit 2;;
   esac
 done
-exec "$root/run.sh" play "${settings[@]%%|*}" "$@"
+detail "$preset" >/dev/null || { echo "play.sh: DETAIL=$preset: stock, high, medium, low or lowest" >&2; exit 2; }
+mapfile -t details < <(detail "$preset")
+exec "$root/run.sh" play "${settings[@]%%|*}" "${details[@]}" "$@"

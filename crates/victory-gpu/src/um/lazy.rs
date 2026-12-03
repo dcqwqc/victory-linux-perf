@@ -93,6 +93,46 @@ const SEEN_LATER: usize = 16;
 const NOT_REVEALED: usize = 17;
 static COUNTS: [AtomicU64; 18] = [const { AtomicU64::new(0) }; 18];
 
+/// What a page held when the title mapped it ([`bind`]), counted in
+/// diagnostics builds for the log line: the same page of the same pool,
+/// still bound (`SAME`) or as it was before the title unmapped it (`BACK`),
+/// another page (`OTHER`), or nothing known (`FRESH`); each but the last by
+/// whether the processor's mapping was there (`_REAL`) or not. A `SAME` or
+/// `BACK` mapping changes nothing the title or the card can see, and costs
+/// the driver a mapping all the same.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+mod held {
+    pub const SAME_REAL: usize = 0;
+    pub const SAME: usize = 1;
+    pub const OTHER_REAL: usize = 2;
+    pub const OTHER: usize = 3;
+    pub const BACK_REAL: usize = 4;
+    pub const BACK: usize = 5;
+    pub const FRESH: usize = 6;
+}
+#[cfg(feature = "diagnostics")]
+static HELD_AT_BIND: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// A page's entry (`BOUND`, `REAL`, pool and index) as its last unbind found
+/// it ([`held`]'s `BACK`).
+#[cfg(feature = "diagnostics")]
+static LAST: [AtomicU64; PAGES] = [const { AtomicU64::new(0) }; PAGES];
+
+/// The class of [`held`] for a page with entry `now`, last unbound as
+/// `last`, that is mapped as page `index` of pool `id`.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+fn held_as(now: u64, last: u64, id: u32, index: u64) -> usize {
+    let wanted = u64::from(id) << POOL | index << INDEX;
+    let key = |e: u64| e >> POOL << POOL;
+    let real = |e: u64| usize::from(e & REAL == 0);
+    if now & BOUND != 0 {
+        if key(now) == wanted { held::SAME_REAL + real(now) } else { held::OTHER_REAL + real(now) }
+    } else if last & BOUND != 0 && key(last) == wanted {
+        held::BACK_REAL + real(last)
+    } else {
+        held::FRESH
+    }
+}
+
 const SITES: usize = 64;
 static SITE: [AtomicUsize; SITES] = [const { AtomicUsize::new(0) }; SITES];
 static SITE_HITS: [AtomicU64; SITES] = [const { AtomicU64::new(0) }; SITES];
@@ -625,6 +665,9 @@ pub fn bind(id: u32, offset: u64, len: usize, at: usize) -> Option<bool> {
         }
         for i in 0..n {
             let e = was[k + i];
+            #[cfg(feature = "diagnostics")]
+            HELD_AT_BIND[held_as(e, LAST[first + k + i].load(Ordering::Relaxed), id, (from >> 16) + i as u64)]
+                .fetch_add(1, Ordering::Relaxed);
             let page_at = base + i * K64;
             if touched {
                 let mut old = 0;
@@ -696,6 +739,8 @@ pub fn unbind(at: usize, len: usize) -> Option<bool> {
     let mut ok = super::unalias(at, len);
     for (k, &e) in was.iter().enumerate() {
         if e & BOUND != 0 {
+            #[cfg(feature = "diagnostics")]
+            LAST[first + k].store(e & (BOUND | REAL) | e >> POOL << POOL, Ordering::Relaxed);
             uncount(NOW_BOUND);
             count(UNBINDS, 1);
         }
@@ -743,6 +788,24 @@ fn reserve(base: usize) -> bool {
     }
 }
 
+/// `VICTORY_LAZY_TOUCH=1`: a page made real is read once at its first byte
+/// before it is handed back. The kernel fills the processor's page table
+/// forward from the address a fault lands on, sixteen 4 KiB pages at most
+/// (TTM's prefault): from the first byte that is the whole 64 KiB page in one
+/// fault, where the title's own touches, anywhere in the page, come back for
+/// the rest of it. Each fault waits for the card's address space while a
+/// submission holds it. On the camera sweep (2026-12-03, one run each) the
+/// title's main thread took 1.18 faults a page made real against 1.94, its
+/// faults on a page already faulted fell from 132,000 to 19,000, the time in
+/// faults from 27.8 to 13.4 s and those of 5 ms or more from 1,171 to 470.
+/// Off by default: with it the frames were no shorter, and somewhat longer in
+/// both of two alternated pairs (mean 46.4 and 47.5 ms against 44.3 and 45.7,
+/// median p99 98.7 and 102.8 against 93.6 and 93.7).
+fn touch_made() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_TOUCH").is_some_and(|v| v == "1"))
+}
+
 fn make(entry: u64, base: usize) -> bool {
     let Some(um) = get() else {
         return false;
@@ -773,6 +836,10 @@ fn make(entry: u64, base: usize) -> bool {
     }
     let mut old = 0;
     unsafe { mem::VirtualProtect(base as *const c_void, K64, mem::PAGE_READWRITE, &mut old) };
+    if touch_made() {
+        // SAFETY: the page was mapped readable and writable just above.
+        unsafe { (base as *const u8).read_volatile() };
+    }
     true
 }
 
@@ -971,6 +1038,14 @@ pub(super) fn line() -> Option<String> {
         "; {} of the mapped shown to the card, since the start {} at once, {} not, {} of those when first read",
         n[NOW_SEEN], n[SEEN_AT_ONCE], n[NOT_SEEN], n[SEEN_LATER]
     );
+    #[cfg(feature = "diagnostics")]
+    let card = {
+        let h: Vec<u64> = HELD_AT_BIND.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+        format!(
+            "{card}; of the mappings since the start, by what the page held (not yet at the title's address + at it): the same page still mapped {}+{}, another page {}+{}, the same page as before its unmapping {}+{}, nothing known {}",
+            h[held::SAME], h[held::SAME_REAL], h[held::OTHER], h[held::OTHER_REAL], h[held::BACK], h[held::BACK_REAL], h[held::FRESH]
+        )
+    };
     Some(format!(
         "lazy pages: {} mapped in the table, {} of them at the title's address{card}; since the start {} mappings and {} unmappings, {} pages touched by the title, {} by us, {} beside those, {} for the kernel ({} failed); {} MiB read and {} MiB written through pool windows, {} copies stopped at an unmapped page; {} MiB of windows touched ahead; touched from:{from}",
         n[NOW_BOUND],
@@ -987,4 +1062,29 @@ pub(super) fn line() -> Option<String> {
         n[REFUSED],
         n[WARM]
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a mapping finds at its page, told apart by the entry it locks and
+    /// by what the last unmapping left.
+    #[test]
+    fn a_mapping_is_told_by_what_its_page_held() {
+        let entry = |id: u64, index: u64, bits: u64| id << POOL | index << INDEX | bits;
+        let none = 0;
+        // Still bound: the pool and the index decide, other bits do not.
+        assert_eq!(held_as(entry(3, 7, BOUND | REAL | SEEN | HELD), none, 3, 7), held::SAME_REAL);
+        assert_eq!(held_as(entry(3, 7, BOUND | HELD), none, 3, 7), held::SAME);
+        assert_eq!(held_as(entry(3, 8, BOUND | REAL), none, 3, 7), held::OTHER_REAL);
+        assert_eq!(held_as(entry(4, 7, BOUND), none, 3, 7), held::OTHER);
+        // A bound page is not asked what it held before.
+        assert_eq!(held_as(entry(4, 7, BOUND), entry(3, 7, BOUND | REAL), 3, 7), held::OTHER);
+        // Unbound (a reservation's hole): what the last unmapping found.
+        assert_eq!(held_as(HELD, entry(3, 7, BOUND | REAL), 3, 7), held::BACK_REAL);
+        assert_eq!(held_as(HELD, entry(3, 7, BOUND), 3, 7), held::BACK);
+        assert_eq!(held_as(HELD, entry(3, 6, BOUND | REAL), 3, 7), held::FRESH);
+        assert_eq!(held_as(HELD, none, 0, 0), held::FRESH);
+    }
 }
