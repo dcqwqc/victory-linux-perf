@@ -299,13 +299,14 @@ impl OpticsActions {
 }
 
 // Positive frontend evidence, adapted from VIctory-xmem's MENU_ACTIONS.
-const MENU_ACTIONS: [u32; 12] = [
+const MENU_ACTIONS: [u32; 14] = [
     joaat("INPUT_FRONTEND_ACCEPT"), joaat("INPUT_FRONTEND_CANCEL"),
     joaat("INPUT_FRONTEND_UP"), joaat("INPUT_FRONTEND_DOWN"),
     joaat("INPUT_GAME_MENU_ACCEPT"), joaat("INPUT_GAME_MENU_CANCEL"),
     joaat("INPUT_GAME_MENU_UP"), joaat("INPUT_GAME_MENU_DOWN"),
     joaat("INPUT_MAP_MENU_ACCEPT"), joaat("INPUT_MAP_MENU_CANCEL"),
     joaat("INPUT_CURSOR_ACCEPT"), MAP_MOVE_ACTION,
+    joaat("INPUT_FRONTEND_RDOWN"), joaat("INPUT_FRONTEND_RRIGHT"),
 ];
 
 static WHEEL_OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1247,6 +1248,18 @@ mod tests {
             unsafe { relay((&mut relay_state as *mut Relay).cast(), &e) };
         }
         assert_eq!(RECEIVED.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn footer_actions_are_recognized_even_without_general_menu_navigation() {
+        for action in ["INPUT_FRONTEND_RDOWN", "INPUT_FRONTEND_RRIGHT"] {
+            assert!(MENU_ACTIONS.contains(&joaat(action)));
+        }
+        let profile = parse_native_keys("Space = INPUT_JUMP, INPUT_FRONTEND_RDOWN | INPUT_FRONTEND_RDOWN
+Esc = INPUT_FRONTEND_PAUSE, INPUT_FRONTEND_RRIGHT | INPUT_FRONTEND_RRIGHT
+");
+        assert!(profile[0].1.contains(&joaat("INPUT_FRONTEND_RDOWN")));
+        assert!(profile[1].1.contains(&joaat("INPUT_FRONTEND_RRIGHT")));
     }
 
     #[test]
