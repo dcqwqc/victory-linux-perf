@@ -339,6 +339,25 @@ pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
     .each(count, f);
 }
 
+/// How many threads record a prelude with many texture uploads, the
+/// submitting one counted (`VICTORY_PRELUDE_THREADS`; 1 unless set).
+pub(crate) fn prelude_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let asked: usize = std::env::var("VICTORY_PRELUDE_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1);
+        if asked > 1 {
+            tracing::info!(threads = asked.min(8), "a prelude's texture uploads are recorded by several threads (VICTORY_PRELUDE_THREADS)");
+        }
+        asked.clamp(1, 8)
+    })
+}
+
+/// [`Pool::each`] on threads kept for recording a prelude's uploads.
+pub(crate) fn each_prelude(count: usize, f: &(dyn Fn(usize) + Sync)) {
+    static POOL: OnceLock<&'static Pool> = OnceLock::new();
+    POOL.get_or_init(|| Pool::new("victory-prelude", prelude_threads())).each(count, f);
+}
+
 /// Calls `f` with every number below `count`, on this thread and on threads
 /// kept for making descriptors (`VICTORY_VIEW_THREADS`, 4 with this one, 6 for records; 1:
 /// on this one alone). Those for `records`, the heaps' records copied as

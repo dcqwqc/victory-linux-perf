@@ -1386,6 +1386,9 @@ pub(crate) struct HostList {
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: OnceLock<Option<Prelude>>,
+    /// More lists for a prelude with many uploads, recorded by several
+    /// threads at once ([`prelude_pieces`]); they run after it, in order.
+    prelude_more: Mutex<Vec<Prelude>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -1426,6 +1429,22 @@ pub(crate) struct HostList {
 
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+
+/// How many lists at most a prelude of `uploads` uploads is recorded on,
+/// each by a thread of its own (`VICTORY_PRELUDE_THREADS`, 1 unless set: the
+/// submitting thread alone). A camera turn brings some hundreds of uploads
+/// into one prelude, about 19 microseconds each in the driver, and the card
+/// has nothing of the submission until they are recorded. Under 128 uploads
+/// waking a helper costs more than it saves.
+fn prelude_pieces(uploads: usize) -> usize {
+    match crate::land::prelude_threads() {
+        threads if threads > 1 && uploads >= 128 => threads,
+        _ => 1,
+    }
+}
+
+/// Preludes recorded by several threads, their uploads, the lists used.
+static PRELUDE_SPREAD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// Whether a host list's prelude is made when the list first needs one. A
 /// prelude runs the texture transitions and twin copies a list needs before
@@ -4641,6 +4660,7 @@ impl Host {
                 twins: Mutex::default(),
                 plane_late: Mutex::default(),
                 prelude,
+                prelude_more: Mutex::default(),
                 pipelines,
                 #[cfg(feature = "diagnostics")]
                 indirects,
@@ -6274,7 +6294,7 @@ impl Host {
         for (_run, list) in runs.iter().enumerate() {
             let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude(&uploads) {
+            for prelude in list.prelude(&uploads) {
                 #[cfg(feature = "diagnostics")]
                 marks.push((lists.len(), crate::copystat::Timed::Prelude));
                 lists.push(Some(prelude));
@@ -7402,7 +7422,7 @@ impl HostList {
     /// from the other, if a list submitted earlier left it behind. For
     /// title-written textures refreshed on this submission (`uploads`), it
     /// records `CopyTextureRegion` right before the list runs.
-    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, (bool, u32))]) -> Option<ID3D12CommandList> {
+    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, (bool, u32))]) -> Vec<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -7503,7 +7523,7 @@ impl HostList {
         }));
         let arena = if self.arena_uses.load(Ordering::Acquire) { crate::memory::card::take() } else { Vec::new() };
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && arena.is_empty() {
-            return None;
+            return Vec::new();
         }
         let Some((allocator, list)) = self
             .prelude
@@ -7512,6 +7532,37 @@ impl HostList {
         else {
             fail(format_args!("no host list for a state prelude"));
         };
+        // Many uploads: several threads record them, each on a list of its
+        // own, in chunks taken as the threads come: a helper that wakes late
+        // takes fewer and the submitting thread, which takes them too, never
+        // waits for work nobody began. The lists run in the order the
+        // threads came, not the uploads'. That is nothing to a texture with
+        // one upload here (nine in ten). The others' (a texture viewed from
+        // two first levels has two, into levels they share) are recorded
+        // behind them, on the last list, in their order.
+        /// Uploads a thread takes at a time: as many copies as the layer
+        /// below gathers before it writes their barriers.
+        const CHUNK: usize = 32;
+        let mut more = self.prelude_more.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lists = prelude_pieces(uploads.len());
+        // The uploads spread (their places), and the ones kept in order.
+        let (mut alone, mut kept) = (Vec::new(), Vec::new());
+        if lists > 1 {
+            let texture = |i: usize| std::sync::Arc::as_ptr(&uploads[i].0.copy) as usize;
+            let mut times: std::collections::HashMap<usize, u32> = std::collections::HashMap::with_capacity(uploads.len());
+            for i in 0..uploads.len() {
+                *times.entry(texture(i)).or_default() += 1;
+            }
+            (alone, kept) = (0..uploads.len()).partition(|&i| times[&texture(i)] == 1);
+            lists = prelude_pieces(alone.len());
+        }
+        let cuts: Vec<usize> = (0..alone.len()).step_by(CHUNK).chain([alone.len()]).collect();
+        while lists > 1 && more.len() + 1 < lists {
+            match host().and_then(|h| h.make_prelude()) {
+                Some(prelude) => more.push(prelude),
+                None => lists = 1,
+            }
+        }
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
         let recorded = unsafe {
@@ -7527,6 +7578,9 @@ impl HostList {
                     record_twin_copy(list, &depth.texture, twin, *colour);
                 }
                 crate::memory::card::record(self,list,&arena);
+                if lists > 1 {
+                    return Ok(());
+                }
                 for (upload, (_, levels)) in uploads {
                     upload.record(self, list, *levels);
                 }
@@ -7539,7 +7593,88 @@ impl HostList {
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
-        list.cast().ok()
+        let mut used = 1;
+        if lists > 1 {
+            struct Shared<T>(T);
+            // SAFETY: a list and its allocator are used by one thread, the
+            // one that took their place; the rest is read.
+            unsafe impl<T> Sync for Shared<T> {}
+            impl<T> Shared<T> {
+                fn get(&self) -> &T {
+                    &self.0
+                }
+            }
+            thread_local! {
+                /// The recording this thread last took part in, and its list's place.
+                static MINE: std::cell::Cell<(u64, usize)> = const { std::cell::Cell::new((0, 0)) };
+            }
+            static RECORDINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let recording = RECORDINGS.fetch_add(1, Ordering::Relaxed);
+            let places = std::sync::atomic::AtomicUsize::new(0);
+            let shared = Shared((self, list, &more[..], uploads, &cuts[..], &alone[..]));
+            let failed = Mutex::new(None::<String>);
+            crate::land::each_prelude(cuts.len() - 1, &|chunk| {
+                let (host_list, first, more, uploads, cuts, alone) = *shared.get();
+                // SAFETY: as above; the list is this thread's alone until
+                // every chunk is done.
+                let recorded = unsafe {
+                    (|| {
+                        let (was, mut place) = MINE.get();
+                        if was != recording {
+                            // (The first place is the prelude itself, open
+                            // behind what it begins with.)
+                            place = places.fetch_add(1, Ordering::Relaxed);
+                            MINE.set((recording, place));
+                            if place > 0 {
+                                let (allocator, list) = &more[place - 1];
+                                allocator.Reset()?;
+                                list.Reset(allocator, None)?;
+                            }
+                        }
+                        let list = if place == 0 { first } else { &more[place - 1].1 };
+                        for &i in &alone[cuts[chunk]..cuts[chunk + 1]] {
+                            uploads[i].0.record(host_list, list, uploads[i].1.1);
+                        }
+                        windows::core::Result::Ok(())
+                    })()
+                };
+                if let Err(e) = recorded {
+                    *failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
+                }
+            });
+            if let Some(e) = failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                fail(format_args!("a part of a host state prelude did not record ({e})"));
+            }
+            // The lists that were used run in the order of their places; the
+            // last of them has the uploads kept in order, then the barriers.
+            used = places.load(Ordering::Relaxed).clamp(1, lists);
+            // SAFETY: the threads are done with them.
+            let closed = unsafe {
+                (0..used).try_for_each(|place| {
+                    let list = if place == 0 { list } else { &more[place - 1].1 };
+                    if place == used - 1 {
+                        for &i in &kept {
+                            uploads[i].0.record(self, list, uploads[i].1.1);
+                        }
+                        if !barriers.is_empty() {
+                            list.ResourceBarrier(&barriers);
+                        }
+                    }
+                    list.Close()
+                })
+            };
+            if let Err(e) = closed {
+                fail(format_args!("a host state prelude's lists did not close ({e})"));
+            }
+            PRELUDE_SPREAD[3].fetch_add(kept.len() as u64, Ordering::Relaxed);
+            let spread = PRELUDE_SPREAD[0].fetch_add(1, Ordering::Relaxed) + 1;
+            let all = PRELUDE_SPREAD[1].fetch_add(uploads.len() as u64, Ordering::Relaxed) + uploads.len() as u64;
+            let on = PRELUDE_SPREAD[2].fetch_add(used as u64, Ordering::Relaxed) + used as u64;
+            if spread % 256 == 0 {
+                tracing::info!(preludes = spread, uploads = all, lists = on, "preludes recorded by several threads, since the start");
+            }
+        }
+        std::iter::once(list).chain(more[..used - 1].iter().map(|p| &p.1)).filter_map(|l| l.cast().ok()).collect()
     }
 
     /// Notes what the command about to be recorded does, as a marker

@@ -124,6 +124,7 @@ Put them in `run.conf` or on the command line (`./run.sh play KEY=VAL`, `./play.
 | `VICTORY_AUDIO_RT` | `1` | `0`: the title's audio threads keep the priority Wine gives them. On: `tools/audio-rt.py` moves them to real-time priority (`SCHED_RR`) while the title plays, so a CPU the title saturates does not make the sound crackle with every frame dip. Needs a real-time limit (`ulimit -r`) of at least 10 |
 | `VICTORY_LATE_FENCE` | off | `1`: a queue's wait on a fence whose signal is already in the line of flights is met at once; its work goes to the card behind that signal instead of the sending thread waiting for the card to drain |
 | `VICTORY_LINE_PRIORITY` | off | A Windows thread priority (`1`, `2`, `15`) for the threads between the title and the card: the one that sends lists, the one that waits for late flights and the one that tells the title a fence was reached. No gain measured on the camera sweep at `2` |
+| `VICTORY_PRELUDE_THREADS` | off | e.g. `4` (up to 8): a submission's texture uploads are recorded by that many threads when there are 128 or more of them, instead of by the submitting thread alone while the card waits. A camera turn brings some hundreds at once. Camera sweep, same build: 41.4 / 42.3 ms a frame (99th percentile 83 / 86) with `4` against 45.9 / 47.2 (98) without |
 
 The switches of the shared memory are in [docs/unified-memory.md](docs/unified-memory.md#switches).
 
