@@ -5,6 +5,14 @@ deps=$root/deps
 sys=$WINEPREFIX/drive_c/windows/system32
 
 MESA=(https://gitlab.freedesktop.org/mesa/mesa.git mesa-26.3.1)
+# RADV's pipeline cache key: the build id below in place of each build's own
+# (-Dradv-build-id), so a rebuild of the driver keeps the prepared pipelines
+# (pinned as in Tim-van-Oudheusden/VIctory-xmem-RDNA3 0064b66). The second
+# word is a hash of the Mesa version and of the patch outside the files that
+# compile no shader (winsys, memory, command buffers): step_mesa stops when it
+# differs. Then give a new id (any 40 hex digits) with the hash it prints, and
+# the pipelines are made again.
+RADV_BUILD_ID=(3353cd98c090800d8a2797d965563faa9adfea42 691b9dd2d95beff8)
 VKD3D=(https://github.com/HansKristian-Work/vkd3d-proton 71cae091b06571e51446cf2a937f0b04c237c04d)
 WINE=(https://gitlab.winehq.org/wine/wine.git)
 XWIN=(https://github.com/Jake-Shadle/xwin/releases/download/0.10.0/xwin-0.10.0-x86_64-unknown-linux-musl.tar.gz d870eb4b2f390878af6da1ccd3cf321d22fcb72720984853b4be732ae597fc88)
@@ -97,15 +105,32 @@ step_dlls() {
   fetch "${D3DCOMPILER[@]}" "$deps/d3dcompiler_47.dll"
 }
 
+# The hash beside RADV_BUILD_ID's id, of the Mesa sources as patched.
+radv_compiler() {
+  {
+    echo "${MESA[1]}"
+    git -C "$deps/mesa" diff HEAD -- . ':!src/amd/vulkan/winsys' ':!src/amd/vulkan/radv_device_memory.c' \
+      ':!src/amd/vulkan/radv_radeon_winsys.h' ':!src/amd/vulkan/radv_um.h' \
+      ':!src/amd/vulkan/radv_cmd_buffer.c' ':!src/amd/vulkan/radv_cmd_buffer.h'
+  } | sha256sum | cut -c1-16
+}
+
 step_mesa() {
   source_of mesa "${MESA[@]}"
-  local b=$deps/mesa/build
+  local b=$deps/mesa/build compiler
+  compiler=$(radv_compiler)
+  if [ "$compiler" != "${RADV_BUILD_ID[1]}" ]; then
+    echo "the Mesa version or the shader-compiling part of patches/mesa.patch changed:"
+    echo "set RADV_BUILD_ID in setup.sh to a new id and the hash $compiler"
+    exit 1
+  fi
   if [ ! -f "$b/build.ninja" ]; then
     logged mesa meson setup "$b" "$deps/mesa" --prefix "$deps/mesa-inst" --buildtype release -Db_ndebug=true \
       -Dvulkan-drivers=amd -Dgallium-drivers= -Dplatforms=x11,wayland -Dllvm=disabled \
       -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dgbm=disabled -Dglx=disabled -Degl=disabled \
       -Dvideo-codecs= -Dvulkan-layers= -Dtools=
   fi
+  logged mesa meson configure "$b" -Dradv-build-id="${RADV_BUILD_ID[0]}"
   echo "building mesa"
   logged mesa meson install -C "$b"
 }
