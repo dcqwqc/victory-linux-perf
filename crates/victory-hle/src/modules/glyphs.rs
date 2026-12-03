@@ -61,11 +61,14 @@ pub(super) fn note_activity(keyboard_mouse: bool, controller: bool) {
     let previous = last_activity();
     let next = next_activity(previous, keyboard_mouse, controller);
     if next != previous {
-        ACTIVITY.store(match next {
-            Activity::Unknown => 0,
-            Activity::KeyboardMouse => 1,
-            Activity::Controller => 2,
-        }, std::sync::atomic::Ordering::Relaxed);
+        ACTIVITY.store(
+            match next {
+                Activity::Unknown => 0,
+                Activity::KeyboardMouse => 1,
+                Activity::Controller => 2,
+            },
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 }
 
@@ -155,11 +158,20 @@ mod tests {
         assert_eq!(choose(family("auto"), false, false, Unknown), Family::Pc);
         assert_eq!(choose(family("auto"), true, false, Unknown), Family::Xbox);
         assert_eq!(choose(family("auto"), true, true, Unknown), Family::Ps);
-        assert_eq!(choose(family("auto"), true, true, KeyboardMouse), Family::Pc);
+        assert_eq!(
+            choose(family("auto"), true, true, KeyboardMouse),
+            Family::Pc
+        );
         assert_eq!(choose(family("auto"), true, true, Controller), Family::Ps);
         assert_eq!(choose(family("auto"), false, true, Controller), Family::Pc);
-        assert_eq!(choose(family("ps"), false, false, KeyboardMouse), Family::Ps);
-        assert_eq!(choose(family("off"), false, false, KeyboardMouse), Family::Xbox);
+        assert_eq!(
+            choose(family("ps"), false, false, KeyboardMouse),
+            Family::Ps
+        );
+        assert_eq!(
+            choose(family("off"), false, false, KeyboardMouse),
+            Family::Xbox
+        );
     }
 
     #[test]

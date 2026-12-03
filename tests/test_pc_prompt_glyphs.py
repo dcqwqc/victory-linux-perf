@@ -303,6 +303,13 @@ class Builtin(unittest.TestCase):
         for style in pc.TABLES:
             self.assertEqual(sorted(pc.TABLES[style]), N)
 
+    def test_pc_scroll_and_crouch_glyphs(self):
+        for slot, direction in [(4, "scrollup"), (5, "scrolldown"), (10, "scrollboth")]:
+            self.assertEqual(pc.BUILTIN_PC[slot], ("mouse", direction))
+            self.assertTrue(pc.footprint(slot, *pc.builtin_picture(slot, style="pc"))[0])
+        self.assertEqual(pc.BUILTIN_PC[16], ("wide", "CTRL"))
+        self.assertEqual(pc.BUILTIN_PC[31], ("key", "R"))
+
     def test_the_padded_movie_is_the_title_s_length_and_draws_back_to_the_pictures(self):
         data = self.movie
         self.assertEqual(len(data), pc.MOVIE_SIZE)

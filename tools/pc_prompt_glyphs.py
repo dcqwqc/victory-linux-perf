@@ -905,9 +905,9 @@ class GlyphSet:
         xs = [p[0] for _, cs in entries for start, segs in cs for p in [start] + [q for s in segs for q in s[1:]]]
         ys = [p[1] for _, cs in entries for start, segs in cs for p in [start] + [q for s in segs for q in s[1:]]]
         x0, y0, x1, y1 = swf.BOUNDS.get(n, (0, 0, swf.BOX, swf.BOX))
-        # An invisible rectangle keeps the sprite at least as large as the Xbox glyph it stands in for.
+        # A zero-area diagonal keeps the sprite as large as the Xbox glyph without anything a highlight tint could fill.
         if not xs or min(xs) > x0 + 2 or min(ys) > y0 + 2 or max(xs) < x1 - 2 or max(ys) < y1 - 2:
-            g.items.append(movie.shape([swf.poly_contour([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])], swf.CLEAR))
+            g.items.append(movie.shape([swf.poly_contour([(x0, y0), (x1, y1)])], swf.CLEAR))
         for colour, contours in entries:
             g.items.append(movie.shape(contours, RGBA[colour]))
         return g
@@ -1259,7 +1259,8 @@ BUILTIN.update({
 })
 # PC stand-in table, distinct from native action bindings.
 BUILTIN_PC = dict(BUILTIN_NATIVE)
-BUILTIN_PC.update({16: ("wide", "CTRL"), 30: ("wide", "SHIFT"),
+BUILTIN_PC.update({4: ("mouse", "scrollup"), 5: ("mouse", "scrolldown"),
+                   10: ("mouse", "scrollboth"), 16: ("wide", "CTRL"), 30: ("wide", "SHIFT"),
                    31: ("key", "R"), 32: ("wide", "SPACE"), 39: ("key", "V")})
 TABLES = {"default": BUILTIN, "pc": BUILTIN_PC, "native": BUILTIN_NATIVE}
 
@@ -1516,6 +1517,15 @@ def builtin_picture(n, scale=4, style="default"):
         which = what[0]
         if which in ("left", "right"):
             draw_mouse(d, which, 16, 5, 48, 59)
+        elif which.startswith("scroll"):
+            draw_mouse(d, None, 20, 15, 44, 49)
+            d.rrect(29, 19, 35, 29, 2, "K")
+            ways = {"scrollup": (UP,), "scrolldown": (DOWN,), "scrollboth": (UP, DOWN)}[which]
+            for way in ways:
+                cy = 8.5 if way == UP else 55.5
+                pts = arrow_points(way, 32, cy, 10, shaft=0.32)
+                d.poly(swf.stroke(pts, 2.4, closed=True), "K")
+                d.poly(pts, "W")
         else:
             draw_mouse(d, None, 21.5, 16.5, 42.5, 47.5)
             draw_moves(d, which, 32, 32, 29.2, 11.5)

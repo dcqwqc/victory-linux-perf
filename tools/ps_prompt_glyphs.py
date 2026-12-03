@@ -28,7 +28,7 @@ declares one empty ``MovieClip`` subclass per export, and a SymbolClass tag bind
 loader that looks symbols up by class name or by export name finds them either way.
 
 Canvas: each glyph sits in the 64 x 64 pixel box (1280 twips) the Xbox glyphs use, registration at its top left, and
-an invisible rectangle of the Xbox glyph's own bounds keeps the sprite's bounds the same.
+a zero-area diagonal across the Xbox glyph's own bounds keeps the sprite's bounds the same.
 """
 
 import argparse
@@ -547,7 +547,7 @@ def build_sprite(movie, n):
     g = Glyph(movie)
     x0, y0, x1, y1 = BOUNDS.get(n, (0, 0, BOX, BOX))
     if not MONO:  # mono: no see-through box behind the glyph (a highlight's colour change showed it as a black halo)
-        g.items.append(movie.shape([poly_contour(clockwise([(x0, y0), (x1, y0), (x1, y1), (x0, y1)]))], CLEAR))
+        g.items.append(movie.shape([poly_contour([(x0, y0), (x1, y1)])], CLEAR))
     if n in DPAD:
         draw_dpad(g, DPAD[n])
     elif n in (12, 13, 14, 15, 17, 18, 19):

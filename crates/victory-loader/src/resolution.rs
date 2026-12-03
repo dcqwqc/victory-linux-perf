@@ -79,9 +79,11 @@ pub fn parse_render_scale(spec: &str) -> Option<f32> {
 }
 
 /// `VICTORY_FFX_SCALE=<s>`, 0.5 to 1.0: FidelityFX's render scale (Series
-/// S). Crashed at 0.5 (run res-6); see the module's notes.
+/// S; empty: unset). 0.5 at 2560x1440 output renders 1280x720, which the
+/// title's Series S pools hold (runs s1440-fsr4, s1440-free-a/b); larger
+/// renders at 2560x1440 ran a pool out at load.
 pub fn asked_ffx_scale() -> Option<f32> {
-    let spec = std::env::var("VICTORY_FFX_SCALE").ok()?;
+    let spec = std::env::var("VICTORY_FFX_SCALE").ok().filter(|s| !s.trim().is_empty())?;
     let scale = parse_render_scale(&spec);
     if scale.is_none() {
         eprintln!("VIctory: VICTORY_FFX_SCALE={spec}: expected 0.5 to 1.0");

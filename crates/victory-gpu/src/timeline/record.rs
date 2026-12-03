@@ -352,7 +352,10 @@ pub(crate) fn title_thread() {
 
 /// Looks every quarter of a millisecond where the title's submitting threads
 /// are, while the recording goes on: what they do outside our calls (a loop
-/// on a value in memory has no event of its own).
+/// on a value in memory has no event of its own). The process's other
+/// threads not of ours (unnamed or not `victory-*`: the title's jobs, the
+/// system's) are looked at too, four of them a round in turn, so that what a
+/// job thread the present waits for does without a span of ours is seen.
 fn sample() {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext};
@@ -362,13 +365,23 @@ fn sample() {
     /// `GetThreadContext` wants a 16-byte aligned context.
     #[repr(C, align(16))]
     struct Aligned(CONTEXT);
+    /// Others looked at a round.
+    const OTHERS: usize = 4;
+    let me = thread();
+    let others: Vec<u32> = super::report::Threads::now()
+        .all
+        .iter()
+        .filter(|(id, (_, name, _))| **id != me && !name.starts_with("victory"))
+        .map(|(id, _)| *id)
+        .collect();
+    let mut turn = 0;
     let mut open: Vec<(u32, *mut std::ffi::c_void)> = Vec::new();
     while on() {
-        for place in &TITLES {
-            let id = place.load(Ordering::Relaxed);
-            if id == 0 {
-                continue;
-            }
+        let titles: Vec<u32> = TITLES.iter().map(|p| p.load(Ordering::Relaxed)).filter(|&id| id != 0).collect();
+        let more: Vec<u32> =
+            (0..OTHERS.min(others.len())).map(|k| others[(turn + k) % others.len()]).filter(|id| !titles.contains(id)).collect();
+        turn += OTHERS;
+        for id in titles.iter().copied().chain(more) {
             let thread = match open.iter().find(|o| o.0 == id) {
                 Some(o) => o.1,
                 None => {
@@ -404,10 +417,11 @@ fn sample() {
                 if known { context.0.Rip as usize } else { 0 }
             };
             let t = ticks();
-            // What lies near the instruction may be a return address; where
-            // the instruction is the system's, all of it may tell something.
+            // What lies near the instruction may be a return address, and so
+            // may what lies near this code (ours, below a system call).
             let mut frames = [0usize; DEPTH];
-            let near = words.iter().copied().filter(|w| *w != 0 && (at >> 40 == 0x7f || w.abs_diff(at) < 0x1000_0000));
+            let ours = sample as fn() as usize;
+            let near = words.iter().copied().filter(|w| *w != 0 && (w.abs_diff(at) < 0x1000_0000 || w.abs_diff(ours) < 0x1000_0000));
             for (frame, word) in frames.iter_mut().zip(near) {
                 *frame = word;
             }

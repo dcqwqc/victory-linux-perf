@@ -124,6 +124,10 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            "VICTORY_QUAD_GUARD",
+            "VICTORY_GLASS_DITHER_OFF",
+            "VICTORY_GLASS_DIRT_OPACITY",
+            "VICTORY_KILL_CONTINUE",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -131,6 +135,10 @@ fn build() -> [u8; 32] {
                 bytes.extend_from_slice(value.as_encoded_bytes());
             }
             bytes.push(0);
+        }
+        // Preserve the existing translation key when this experiment is off.
+        if std::env::var_os("VICTORY_WAVE64_UAV").is_some_and(|v| v == "1") {
+            bytes.extend_from_slice(b"VICTORY_WAVE64_UAV=1");
         }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());

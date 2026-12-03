@@ -49,7 +49,7 @@ if [ "${SAFE:-0}" = 1 ]; then
   export VICTORY_UNDER_WIDE=0 VICTORY_LAND_ECHO=0
 else
   export VICTORY_THIN=1 VICTORY_THIN_THREADS=10 VICTORY_THIN_PRIORITY=-1
-  export VICTORY_JOIN_PARTS=8 VICTORY_UPLOAD_AHEAD=1
+  export VICTORY_JOIN_PARTS=8 VICTORY_DSTORAGE_CACHE_MB=2048
   export VICTORY_LAND_ECHO=0
   export VICTORY_PORT_CBV=1 VICTORY_PORT_CONSTANTS_ORDER_ALONE=0
   export VICTORY_PORT_DESCRIPTORS=1 VICTORY_PORT_COPIES=1 VICTORY_PORT_GUARD=1 VICTORY_PORT_JOURNAL=1
@@ -107,6 +107,13 @@ if [ "$mode" = play ] && [ "${VICTORY_PROMPTS:-xbox}" != xbox ]; then
 fi
 echo "Runtime: ${PROTON_DIR:-$WINE_BIN} | Binary: $exe"
 cd "$root"
+# The title's audio threads at real-time priority while it plays: on a CPU the
+# title and we saturate, its mixer waited over 100 ms a second for a core and
+# the sound crackled with every frame dip (tools/audio-rt.py; VICTORY_AUDIO_RT=0
+# leaves them as they are).
+if [ "$mode" = play ] && [ "${VICTORY_AUDIO_RT:-1}" != 0 ] && command -v python3 >/dev/null; then
+  python3 -I "$root/tools/audio-rt.py" "$state/run" "um-$mode-$$.scope" </dev/null &
+fi
 case "$mode" in
   shaders) args=(shaders "$(win "$GAME/shaders.rpf")");;
   warm) args=(warm --used);;

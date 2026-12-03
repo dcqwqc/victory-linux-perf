@@ -3334,7 +3334,8 @@ impl State {
         // the last pass are made again from it; those whose new view's upload
         // has run are made from that.
         host.texture_views_remade();
-        host.texture_slots_flip();
+        host.texture_slots_finish_ahead(heap, frame);
+        host.texture_slots_flip(heap);
         // And with room, the textures whose upload left a held level
         // without the card's memory are uploaded again.
         if room {
@@ -3492,6 +3493,16 @@ impl State {
                 };
                 if same {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
+                    // Looked at again next frame only where the write watch
+                    // answered (0: it did not; no watch covers title memory
+                    // on the card): there the next look asks the watch and
+                    // reads nothing. Without one every look reads the 48
+                    // KiB again, and a texture that changed once was read
+                    // every frame for the rest of the run, from the card's
+                    // memory at 20-45 MB/s (3,000 reads and 4 s of waiting
+                    // per 30 s in a still scene). Such a texture goes on to
+                    // the later looks instead.
+                    let watch = watch.filter(|&since| since != 0);
                     match (watch, RECHECK_FRAMES.get(usize::from(looks) + 1)) {
                         (None, _) if blank => {
                             let wait = BLANK_RECHECK_FRAMES << looks.min(3);
@@ -3644,8 +3655,13 @@ impl State {
                 && !baking
                 && crate::descriptor::host::show_after()
                 && heap.handle(index).is_some_and(|handle| !host.texture_slot_made_from(index, handle));
+            let mut view_key = 0;
             let view = phase(&mut measure,3,|| heap.handle(index).and_then(|handle| {
-                if shows_other || late { crate::descriptor::view(handle) } else { host.mirror(index, handle, true) }
+                if shows_other || late {
+                    let (view, key) = crate::descriptor::view_with_key(handle)?;
+                    view_key = key;
+                    Some(view)
+                } else { host.mirror(index, handle, true) }
             }));
             let at_once = || {
                 if late && let Some(handle) = heap.handle(index) {
@@ -3678,23 +3694,19 @@ impl State {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
-            let (same, print) = if tabled { (false, None) } else {
+            let (same, print) = if tabled { (None, None) } else {
                 let check = crate::texture::snapshot_checks() && partly.is_none() && heap_recheck();
                 phase(&mut measure, 4, || crate::texture::compare_source(resource, first, check))
             };
-            if same {
+            if let Some((copy, proof)) = same {
                 if changed.is_some() { crate::texture::action_memory::add(3,1); }
                 HEAP_TEXTURES_SAME.fetch_add(1, Ordering::Relaxed);
-                if shows_other && let Some(handle) = heap.handle(index) {
-                    let _ = host.mirror(index, handle, true);
-                }
-                // Its bytes are in, or on the way there in a list before.
-                if late && texture.is_some_and(crate::pool::fresh) && !crate::texture::ahead::there(resource) {
-                    if let Some(handle) = heap.handle(index) {
-                        host.texture_slot_show_after(list, index, handle);
+                if let Some(handle) = heap.handle(index) {
+                    if shows_other {
+                        host.texture_slot_flip(list, index, handle, view_key, copy, Some(proof));
+                    } else if late {
+                        host.texture_slot_show_after(list, index, handle, view_key, copy, Some(proof));
                     }
-                } else {
-                    at_once();
                 }
                 let again = partly.map(|mapped| (frame + 1, mapped));
                 if let Some(((at, len), (print, blank))) = print {
@@ -3727,7 +3739,7 @@ impl State {
                 use crate::texture::ahead::Taken;
                 let (Taken::New(job) | Taken::Known(job)) = ahead;
                 if let Some(handle) = heap.handle(index) {
-                    host.texture_slot_show_ahead(job, index, handle);
+                    host.texture_slot_show_ahead(job, index, handle, view_key);
                 }
                 if changed.is_some() { crate::texture::action_memory::add(4,1); }
                 if let Taken::New(job) = ahead {
@@ -3759,11 +3771,16 @@ impl State {
                 note(if waited { Kind::Waited } else { Kind::Ready }, since);
                 note(Kind::Noticed, away);
             }
-            if shows_other && let Some(handle) = heap.handle(index) {
-                phase(&mut measure,7,|| host.texture_slot_flip(list, index, handle));
-            }
-            if late && let Some(handle) = heap.handle(index) {
-                host.texture_slot_show_after(list, index, handle);
+            if (shows_other || late) && let Some(handle) = heap.handle(index) {
+                let Some(copy) = list.recorded_texture_copy(resource as usize) else {
+                    host.texture_slot_later(index, write, frame, most);
+                    continue;
+                };
+                if shows_other {
+                    phase(&mut measure,7,|| host.texture_slot_flip(list, index, handle, view_key, copy, None));
+                } else {
+                    host.texture_slot_show_after(list, index, handle, view_key, copy, None);
+                }
             }
             #[cfg(feature = "diagnostics")]
             if crate::book::on()
@@ -4015,7 +4032,7 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&mut self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, DEPTH, LIGHT, RADIANCE, Role, Views};
+        use crate::ambient::{AIR, ALPHA, DEPTH, LIGHT, RADIANCE, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else { return false };
         if role == Role::ScreenHits { return false; }
         if role == Role::Miss {
@@ -4055,6 +4072,7 @@ impl State {
             Role::Resolve => LIGHT,
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
+            Role::Alpha => ALPHA,
             Role::Reflected => crate::ambient::REFLECTIONS,
             Role::ReflectedAlpha => crate::ambient::REFLECTIONS_ALPHA,
             _ => unreachable!(),
@@ -4067,7 +4085,7 @@ impl State {
         };
         let format = if matches!(role, Role::Resolve | Role::Reflected) { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-        if of.Format.0 != format || (seen.Width, seen.Height) != (of.Width, of.Height) || volume != (role == Role::Air) {
+        if of.Format.0 != format || (seen.Width, seen.Height) != (of.Width, of.Height) || volume != matches!(role, Role::Air | Role::Alpha) {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             return false;
         }

@@ -26,7 +26,10 @@ Run the generator manually with:
 Set VICTORY_NATIVE_INPUT=1 for the default native action bindings,
 VICTORY_KBM_PC=1 for the PC stand-in table, or neither for keyboard-only
 fallback. The PC glyphs represent fixed default bindings, not context-dependent
-actions or live custom remapping. VICTORY_PC_GLYPHS and VICTORY_PS_GLYPHS can
+actions or live custom remapping. In the PC stand-in layout, the scroll wheel
+also drives D-pad up/down; the arrow keys still work. The L-stick press glyph
+shows Ctrl, and the B glyph shows R. Contextual actions that share one Xbox
+button glyph cannot be distinguished by the fixed movie alone. VICTORY_PC_GLYPHS and VICTORY_PS_GLYPHS can
 point to explicit movie files. Custom PNG sets can be passed via --pc-glyphs.
 The builder preserves unstamped user movies.
 
@@ -56,7 +59,7 @@ require a verified UI integration point in the title, not a second archive
 read. InputIconV2's initializePress/initializeHold paths and device suffix
 selection are candidates, but no runtime hook is assumed here.
 
-Before deploying input changes on Tachibana, verify the following under both
+Before deploying input changes on a Linux test host, verify the following under both
 Series S and Series X with identical output and runtime flags:
 
 - Start with a connected pad, press a keyboard key before movie load, and

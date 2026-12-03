@@ -350,6 +350,13 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == wm::WM_MOUSEWHEEL
+        && unsafe { wm::GetForegroundWindow() == hwnd }
+    {
+        super::gameinput::pc_scroll((wparam >> 16) as i16);
+    } else if message == wm::WM_KILLFOCUS {
+        super::gameinput::clear_pc_scroll();
+    }
     if let Some(result) = super::gameinput::mouse::window_message(hwnd, message, wparam, lparam) {
         return result;
     }
@@ -385,10 +392,27 @@ extern "system" fn window_proc(
     }
     if message == wm::WM_SETCURSOR
         && (lparam as u32 & 0xFFFF) == wm::HTCLIENT
-        && super::gameinput::cursor_locked()
+        && super::gameinput::mouse_look_available()
     {
-        // SAFETY: hides the cursor only inside our client area on the UI thread.
-        unsafe { wm::SetCursor(std::ptr::null_mut()) };
+        // SAFETY: queries the foreground window without modifying it.
+        let focused = unsafe { wm::GetForegroundWindow() == hwnd };
+        let clip_pending = focused && super::gameinput::take_clip_pending();
+        if focused && super::gameinput::cursor_locked() {
+            // SAFETY: hides the cursor on the UI thread inside our client area.
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            if clip_pending {
+                clip_to_client(hwnd);
+            }
+        } else {
+            // SAFETY: the shared system arrow, set on the UI thread inside our client area.
+            unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+            if clip_pending {
+                // Wine uses cursor visibility to choose the Wayland constraint.
+                // SAFETY: a null rectangle releases the foreground window's clip.
+                let released = unsafe { wm::ClipCursor(std::ptr::null()) } != 0;
+                tracing::info!(released, "mouse look: cursor shown and clip released on the window thread");
+            }
+        }
         return 1;
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
@@ -757,3 +781,24 @@ mod tests {
         assert_eq!(seen, [wm::SC_MINIMIZE as usize]);
     }
 }
+
+fn clip_to_client(hwnd: HWND) {
+    let mut rect = RECT::default();
+    // SAFETY: a live window of ours; the rectangle and points are writable.
+    unsafe {
+        if wm::GetClientRect(hwnd, &mut rect) == 0 {
+            return;
+        }
+        let mut corners = [
+            windows_sys::Win32::Foundation::POINT { x: rect.left, y: rect.top },
+            windows_sys::Win32::Foundation::POINT { x: rect.right, y: rect.bottom },
+        ];
+        if gdi::ClientToScreen(hwnd, &mut corners[0]) == 0 || gdi::ClientToScreen(hwnd, &mut corners[1]) == 0 {
+            return;
+        }
+        let screen = RECT { left: corners[0].x, top: corners[0].y, right: corners[1].x, bottom: corners[1].y };
+        let clipped = wm::ClipCursor(&screen) != 0;
+        tracing::info!(clipped, left = screen.left, top = screen.top, right = screen.right, bottom = screen.bottom, "mouse look: cursor hidden and clipped on the window thread");
+    }
+}
+

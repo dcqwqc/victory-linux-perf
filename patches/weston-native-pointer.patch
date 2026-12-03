@@ -1,0 +1,864 @@
+--- a/libweston/backend-wayland/wayland.c
++++ b/libweston/backend-wayland/wayland.c
+@@ -60,6 +60,24 @@
+ #include "shared/timespec-util.h"
+ #include "shared/xalloc.h"
+ #include "xdg-shell-client-protocol.h"
++#include "viewporter-client-protocol.h"
++#include "pointer-constraints-unstable-v1-client-protocol.h"
++#include "relative-pointer-unstable-v1-client-protocol.h"
++#include "cursor-shape-v1-client-protocol.h"
++
++/* Lab: LAB_FIXED_OUTPUT=WxH keeps the nested output (and so the guest's screen) at a fixed size;
++ * the host window size is reached by scaling the buffer with wp_viewport, never by a mode change. */
++static int lab_fixed_w, lab_fixed_h;
++static void lab_fixed_init(void)
++{
++	static int done;
++	const char *v;
++	if (done) return;
++	done = 1;
++	v = getenv("LAB_FIXED_OUTPUT");
++	if (!v || sscanf(v, "%dx%d", &lab_fixed_w, &lab_fixed_h) != 2 || lab_fixed_w <= 0 || lab_fixed_h <= 0)
++		lab_fixed_w = lab_fixed_h = 0;
++}
+ #include "presentation-time-server-protocol.h"
+ #include "linux-dmabuf.h"
+ #include <libweston/pixel-formats.h>
+@@ -87,6 +105,10 @@
+ 		struct wl_compositor *compositor;
+ 		struct xdg_wm_base *xdg_wm_base;
+ 		struct wl_shm *shm;
++		struct wp_viewporter *viewporter;
++		struct zwp_pointer_constraints_v1 *pointer_constraints;
++		struct zwp_relative_pointer_manager_v1 *relative_pointer_manager;
++		struct wp_cursor_shape_manager_v1 *cursor_shape_manager;
+ 
+ 		struct wl_list output_list;
+ 
+@@ -96,6 +118,7 @@
+ 
+ 	bool sprawl_across_outputs;
+ 	bool fullscreen;
++	bool native_pointer;
+ 
+ 	struct theme *theme;
+ 	struct wl_cursor_theme *cursor_theme;
+@@ -122,6 +145,8 @@
+ 
+ 		struct xdg_surface *xdg_surface;
+ 		struct xdg_toplevel *xdg_toplevel;
++		struct wp_viewport *viewport;
++		int32_t lab_dest_w, lab_dest_h;
+ 		int configure_width, configure_height;
+ 		bool wait_for_configure;
+ 	} parent;
+@@ -203,6 +228,9 @@
+ 	struct {
+ 		struct wl_seat *seat;
+ 		struct wl_pointer *pointer;
++		struct zwp_relative_pointer_v1 *relative_pointer;
++		struct wp_cursor_shape_device_v1 *cursor_shape;
++		struct zwp_confined_pointer_v1 *confined_pointer;
+ 		struct wl_keyboard *keyboard;
+ 		struct wl_touch *touch;
+ 
+@@ -213,6 +241,14 @@
+ 	} parent;
+ 
+ 	struct weston_touch_device *touch_device;
++	struct wl_event_source *pointer_timer;
++	bool host_pointer_confined;
++	uint32_t last_relative_ms;
++	bool relative_pending;
++	bool have_look_position;
++	double look_x, look_y;
++	bool look_touch;
++	int32_t look_touch_id;
+ 
+ 	enum weston_key_state_update keyboard_state_update;
+ 	uint32_t key_serial;
+@@ -237,6 +273,12 @@
+ static void
+ wayland_destroy(struct weston_backend *backend);
+ 
++static int
++sync_pointer_lock(void *data);
++
++static void
++input_set_cursor(struct wayland_input *input);
++
+ static inline struct wayland_head *
+ to_wayland_head(struct weston_head *base)
+ {
+@@ -743,6 +785,15 @@
+ wayland_output_destroy(struct weston_output *base)
+ {
+ 	struct wayland_output *output = to_wayland_output(base);
++	struct wayland_input *input;
++
++	wl_list_for_each(input, &output->backend->input_list, link) {
++		if (input->output == output) {
++			input->has_focus = false;
++			input->output = NULL;
++			sync_pointer_lock(input);
++		}
++	}
+ 
+ 	assert(output);
+ 
+@@ -897,6 +948,11 @@
+ 				  &opa.width, &opa.height);
+ 	}
+ 
++	if (output->parent.viewport && output->parent.lab_dest_w > 0 && !output->frame) {
++		inp.width = opa.width = output->parent.lab_dest_w;
++		inp.height = opa.height = output->parent.lab_dest_h;
++	}
++
+ 	region = wl_compositor_create_region(b->parent.compositor);
+ 	wl_region_add(region, inp.x, inp.y, inp.width, inp.height);
+ 	wl_surface_set_input_region(output->parent.surface, region);
+@@ -949,33 +1005,13 @@
+ static int
+ wayland_output_set_windowed(struct wayland_output *output)
+ {
+-	struct wayland_backend *b = output->backend;
+-
+-	if (output->frame)
+-		return 0;
+-
+-	if (!b->theme) {
+-		b->theme = theme_create();
+-		if (!b->theme)
+-			return -1;
+-	}
+-	output->frame = frame_create(b->theme, 100, 100,
+-	                             FRAME_BUTTON_CLOSE, output->title, NULL);
+-	if (!output->frame)
+-		return -1;
+-
+-	if (output->keyboard_count)
+-		frame_set_flag(output->frame, FRAME_FLAG_ACTIVE);
+-
+-	wayland_output_resize_surface(output);
+-
+-	if (output->parent.xdg_toplevel) {
+-		xdg_toplevel_unset_fullscreen(output->parent.xdg_toplevel);
+-	} else {
+-		abort();
+-	}
+-
+-	return 0;
++    if (output->frame) {
++        frame_destroy(output->frame);
++        output->frame = NULL;
++    }
++    wayland_output_resize_surface(output);
++    xdg_toplevel_unset_fullscreen(output->parent.xdg_toplevel);
++    return 0;
+ }
+ 
+ static void
+@@ -1102,6 +1138,36 @@
+ 
+ 	output->parent.wait_for_configure = false;
+ 
++    if (width > 0 && height > 0) {
++        FILE *f = fopen("/display/run/window-size.tmp", "w");
++        if (f) {
++            fprintf(f, "%d %d\n", width, height);
++            fclose(f);
++            rename("/display/run/window-size.tmp", "/display/run/window-size");
++        }
++    }
++
++	lab_fixed_init();
++	if (width > 0 && height > 0 && lab_fixed_w && output->parent.viewport && !output->frame) {
++		output->parent.lab_dest_w = width;
++		output->parent.lab_dest_h = height;
++		weston_log("Lab canvas: host %dx%d -> fixed %dx%d (enabled %d)\n", width, height, lab_fixed_w, lab_fixed_h, output->base.enabled);
++		if (width == lab_fixed_w && height == lab_fixed_h)
++			wp_viewport_set_destination(output->parent.viewport, -1, -1);
++		else
++			wp_viewport_set_destination(output->parent.viewport, width, height);
++		width = lab_fixed_w;
++		height = lab_fixed_h;
++		output->native_mode.width = width;
++		output->native_mode.height = height;
++		/* Before the output is enabled its setup sizes the surface (and picks up lab_dest). */
++		if (output->base.enabled) {
++			wayland_output_resize_surface(output);
++			weston_output_schedule_repaint(&output->base);
++		}
++		return;
++	}
++
+ 	if (width > 0 && height > 0) {
+ 		if (output->frame) {
+ 			int32_t top, bottom, left, right;
+@@ -1159,6 +1225,12 @@
+ 		return -1;
+ 
+ 	wl_surface_set_user_data(output->parent.surface, output);
++	lab_fixed_init();
++	if (lab_fixed_w && b->parent.viewporter)
++		output->parent.viewport =
++			wp_viewporter_get_viewport(b->parent.viewporter, output->parent.surface);
++	weston_log("Lab canvas: fixed %dx%d viewporter %p viewport %p\n", lab_fixed_w, lab_fixed_h,
++		   (void *)b->parent.viewporter, (void *)output->parent.viewport);
+ 
+ 	if (b->parent.xdg_wm_base) {
+ 		output->parent.xdg_surface =
+@@ -1172,7 +1244,8 @@
+ 		xdg_toplevel_add_listener(output->parent.xdg_toplevel,
+ 					  &xdg_toplevel_listener, output);
+ 
+-		xdg_toplevel_set_title(output->parent.xdg_toplevel, output->title);
++		xdg_toplevel_set_title(output->parent.xdg_toplevel, "Grand Theft Auto VI");
++		xdg_toplevel_set_app_id(output->parent.xdg_toplevel, "grand-theft-auto-vi");
+ 
+ 		wl_surface_commit(output->parent.surface);
+ 
+@@ -1547,6 +1620,16 @@
+ 		width = output->parent.configure_width;
+ 		height = output->parent.configure_height;
+ 	}
++	lab_fixed_init();
++	if (lab_fixed_w && output->parent.viewport) {
++		if (width > 0 && height > 0 && (width != lab_fixed_w || height != lab_fixed_h)) {
++			output->parent.lab_dest_w = width;
++			output->parent.lab_dest_h = height;
++			wp_viewport_set_destination(output->parent.viewport, width, height);
++		}
++		width = lab_fixed_w;
++		height = lab_fixed_h;
++	}
+ 
+ 	if (wayland_output_set_size(&output->base, width, height) < 0)
+ 		goto err_set_size;
+@@ -1567,6 +1650,151 @@
+ /* Events received from the wayland-server this compositor is client of: */
+ 
+ /* parent input interface */
++static struct weston_pointer_constraint *
++guest_pointer_lock(struct wayland_input *input)
++{
++	struct weston_pointer *pointer = weston_seat_get_pointer(&input->base);
++	struct weston_view *view;
++	struct weston_pointer_constraint *constraint;
++
++	if (!pointer || pointer->grab == &pointer->default_grab)
++		return NULL;
++
++	wl_list_for_each(view, &input->base.compositor->view_list, link) {
++		wl_list_for_each(constraint, &view->surface->pointer_constraints, link) {
++			if (&constraint->grab == pointer->grab &&
++			    strcmp(wl_resource_get_class(constraint->resource),
++				   "zwp_locked_pointer_v1") == 0)
++				return constraint;
++		}
++	}
++	return NULL;
++}
++
++static bool
++guest_pointer_locked(struct wayland_input *input)
++{
++	return guest_pointer_lock(input) != NULL;
++}
++
++static void
++parent_pointer_confined(void *data, struct zwp_confined_pointer_v1 *confinement)
++{
++	struct wayland_input *input = data;
++	input->host_pointer_confined = true;
++	weston_log("Lab pointer: host pointer confined to the window\n");
++}
++
++static void
++parent_pointer_unconfined(void *data, struct zwp_confined_pointer_v1 *confinement)
++{
++	struct wayland_input *input = data;
++	input->host_pointer_confined = false;
++	weston_log("Lab pointer: host pointer released from the window\n");
++}
++
++static const struct zwp_confined_pointer_v1_listener confined_pointer_listener = {
++	parent_pointer_confined,
++	parent_pointer_unconfined,
++};
++
++static void
++send_look_motion(struct wayland_input *input, uint32_t time, double dx, double dy)
++{
++	struct weston_pointer_motion_event event = {
++		.mask = WESTON_POINTER_MOTION_REL | WESTON_POINTER_MOTION_REL_UNACCEL,
++		.rel = { dx, dy },
++		.rel_unaccel = { dx, dy },
++	};
++
++	if (dx == 0.0 && dy == 0.0)
++		return;
++	timespec_from_msec(&event.time, time);
++	notify_motion(&input->base, &event.time, &event);
++	notify_pointer_frame(&input->base);
++}
++
++static int
++sync_pointer_lock(void *data)
++{
++	struct wayland_input *input = data;
++	struct weston_pointer_constraint *lock;
++	bool focused, requested;
++
++	if (!input->pointer_timer)
++		return 0;
++
++	focused = input->has_focus && input->output &&
++		  input->keyboard_focus == input->output;
++	lock = focused ? guest_pointer_lock(input) : NULL;
++	requested = lock != NULL;
++	if (requested && lock->view && lock->pointer->focus != lock->view) {
++		weston_log("Lab pointer: returning pointer focus to the locking window\n");
++		weston_pointer_set_focus(lock->pointer, lock->view);
++	}
++	if (requested && !input->parent.confined_pointer) {
++		weston_log("Lab pointer: guest locked the pointer, confining the host pointer\n");
++		input->have_look_position = false;
++		input->parent.confined_pointer = zwp_pointer_constraints_v1_confine_pointer(
++			input->backend->parent.pointer_constraints, input->output->parent.surface,
++			input->parent.pointer, NULL, ZWP_POINTER_CONSTRAINTS_V1_LIFETIME_PERSISTENT);
++		zwp_confined_pointer_v1_add_listener(input->parent.confined_pointer,
++						     &confined_pointer_listener, input);
++		input_set_cursor(input);
++	} else if (!requested && input->parent.confined_pointer) {
++		weston_log("Lab pointer: guest released the pointer (focused %d)\n", focused);
++		zwp_confined_pointer_v1_destroy(input->parent.confined_pointer);
++		input->parent.confined_pointer = NULL;
++		input->host_pointer_confined = false;
++		input_set_cursor(input);
++	}
++
++	/* Guest constraints change independently of parent input and repaints. */
++	wl_event_source_timer_update(input->pointer_timer, focused ? 25 : 0);
++	return 0;
++}
++
++static void
++input_handle_relative_motion(void *data, struct zwp_relative_pointer_v1 *pointer,
++			     uint32_t usec_hi, uint32_t usec_lo,
++			     wl_fixed_t dx, wl_fixed_t dy,
++			     wl_fixed_t dx_unaccel, wl_fixed_t dy_unaccel)
++{
++	struct wayland_input *input = data;
++	struct weston_pointer_motion_event event = {
++		.mask = WESTON_POINTER_MOTION_REL | WESTON_POINTER_MOTION_REL_UNACCEL,
++		.rel = { wl_fixed_to_double(dx), wl_fixed_to_double(dy) },
++		.rel_unaccel = { wl_fixed_to_double(dx_unaccel), wl_fixed_to_double(dy_unaccel) },
++	};
++
++	if (!guest_pointer_locked(input))
++		return;
++
++	timespec_from_usec(&event.time, ((uint64_t) usec_hi << 32) | usec_lo);
++	input->relative_pending = true;
++	notify_motion(&input->base, &event.time, &event);
++	notify_pointer_frame(&input->base);
++}
++
++static const struct zwp_relative_pointer_v1_listener relative_pointer_listener = {
++	input_handle_relative_motion,
++};
++
++static void
++input_release_relative_pointer(struct wayland_input *input)
++{
++	if (input->pointer_timer)
++		wl_event_source_remove(input->pointer_timer);
++	if (input->parent.confined_pointer)
++		zwp_confined_pointer_v1_destroy(input->parent.confined_pointer);
++	if (input->parent.relative_pointer)
++		zwp_relative_pointer_v1_destroy(input->parent.relative_pointer);
++	input->pointer_timer = NULL;
++	input->parent.confined_pointer = NULL;
++	input->parent.relative_pointer = NULL;
++	input->host_pointer_confined = false;
++}
++
+ static void
+ input_set_cursor(struct wayland_input *input)
+ {
+@@ -1574,6 +1802,21 @@
+ 	struct wl_buffer *buffer;
+ 	struct wl_cursor_image *image;
+ 
++	if (!input->parent.pointer || !input->output)
++		return;
++	if (input->parent.confined_pointer && input->has_focus &&
++	    input->keyboard_focus == input->output) {
++		wl_pointer_set_cursor(input->parent.pointer, input->enter_serial, NULL, 0, 0);
++		weston_log("Lab cursor: hidden for camera capture\n");
++		return;
++	}
++	if (input->parent.cursor_shape) {
++		wp_cursor_shape_device_v1_set_shape(input->parent.cursor_shape,
++			input->enter_serial, WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
++		weston_log("Lab cursor: host cursor restored\n");
++		return;
++	}
++
+ 	if (!input->backend->cursor)
+ 		return; /* Couldn't load the cursor. Can't set it */
+ 
+@@ -1607,16 +1850,23 @@
+ 		input->output = NULL;
+ 		input->has_focus = false;
+ 		clear_pointer_focus(&input->base);
++		sync_pointer_lock(input);
+ 		return;
+ 	}
+ 
++	input->output = wl_surface_get_user_data(surface);
+ 	x = wl_fixed_to_double(fixed_x);
+ 	y = wl_fixed_to_double(fixed_y);
++	if (input->output && input->output->parent.viewport &&
++	    input->output->parent.lab_dest_w > 0 && !input->output->frame) {
++		/* surface coords are the host window's; the output is the fixed canvas */
++		x = x * lab_fixed_w / input->output->parent.lab_dest_w;
++		y = y * lab_fixed_h / input->output->parent.lab_dest_h;
++	}
+ 
+ 	/* XXX: If we get a modifier event immediately before the focus,
+ 	 *      we should try to keep the same serial. */
+ 	input->enter_serial = serial;
+-	input->output = wl_surface_get_user_data(surface);
+ 
+ 	if (input->output->frame) {
+ 		location = frame_pointer_enter(input->output->frame, input,
+@@ -1637,13 +1887,13 @@
+ 	if (location == THEME_LOCATION_CLIENT_AREA) {
+ 		input->has_focus = true;
+ 		notify_pointer_focus(&input->base, &input->output->base, pos);
+-		wl_pointer_set_cursor(input->parent.pointer,
+-				      input->enter_serial, NULL, 0, 0);
++		input_set_cursor(input);
+ 	} else {
+ 		input->has_focus = false;
+ 		clear_pointer_focus(&input->base);
+ 		input_set_cursor(input);
+ 	}
++	sync_pointer_lock(input);
+ }
+ 
+ static void
+@@ -1665,6 +1915,7 @@
+ 	clear_pointer_focus(&input->base);
+ 	input->output = NULL;
+ 	input->has_focus = false;
++	sync_pointer_lock(input);
+ }
+ 
+ static void
+@@ -1684,6 +1935,12 @@
+ 
+ 	x = wl_fixed_to_double(fixed_x);
+ 	y = wl_fixed_to_double(fixed_y);
++	if (input->output && input->output->parent.viewport &&
++	    input->output->parent.lab_dest_w > 0 && !input->output->frame) {
++		/* surface coords are the host window's; the output is the fixed canvas */
++		x = x * lab_fixed_w / input->output->parent.lab_dest_w;
++		y = y * lab_fixed_h / input->output->parent.lab_dest_h;
++	}
+ 
+ 	if (input->output->frame) {
+ 		location = frame_pointer_motion(input->output->frame, input,
+@@ -1702,19 +1959,34 @@
+ 						    &input->output->base);
+ 
+ 	if (input->has_focus && location != THEME_LOCATION_CLIENT_AREA) {
+-		input_set_cursor(input);
+ 		clear_pointer_focus(&input->base);
+ 		input->has_focus = false;
++		input_set_cursor(input);
++		sync_pointer_lock(input);
+ 		want_frame = true;
+ 	} else if (!input->has_focus &&
+ 		   location == THEME_LOCATION_CLIENT_AREA) {
+-		wl_pointer_set_cursor(input->parent.pointer,
+-				      input->enter_serial, NULL, 0, 0);
+ 		notify_pointer_focus(&input->base, &input->output->base, pos);
+ 		input->has_focus = true;
++		input_set_cursor(input);
++		sync_pointer_lock(input);
+ 		want_frame = true;
+ 	}
+ 
++	if (location == THEME_LOCATION_CLIENT_AREA && guest_pointer_locked(input)) {
++		if (input->relative_pending) {
++			input->relative_pending = false;
++			input->last_relative_ms = time;
++		}
++		if (input->have_look_position && time - input->last_relative_ms > 100)
++			send_look_motion(input, time, x - input->look_x, y - input->look_y);
++		input->look_x = x;
++		input->look_y = y;
++		input->have_look_position = true;
++		return;
++	}
++	input->have_look_position = false;
++
+ 	if (location == THEME_LOCATION_CLIENT_AREA) {
+ 		timespec_from_msec(&ts, time);
+ 		notify_motion_absolute(&input->base, &ts, pos);
+@@ -1947,12 +2219,13 @@
+ 		focus->keyboard_count--;
+ 		if (!focus->keyboard_count && focus->frame)
+ 			frame_unset_flag(focus->frame, FRAME_FLAG_ACTIVE);
+-		if (frame_status(focus->frame) & FRAME_STATUS_REPAINT)
++		if (focus->frame && (frame_status(focus->frame) & FRAME_STATUS_REPAINT))
+ 			weston_output_schedule_repaint(&focus->base);
+ 	}
+ 
+ 	if (!surface) {
+ 		input->keyboard_focus = NULL;
++		sync_pointer_lock(input);
+ 		return;
+ 	}
+ 
+@@ -1962,7 +2235,7 @@
+ 	focus = input->keyboard_focus;
+ 	if (focus->frame) {
+ 		frame_set_flag(focus->frame, FRAME_FLAG_ACTIVE);
+-		if (frame_status(focus->frame) & FRAME_STATUS_REPAINT)
++		if (focus->frame && (frame_status(focus->frame) & FRAME_STATUS_REPAINT))
+ 			weston_output_schedule_repaint(&focus->base);
+ 	}
+ 
+@@ -1971,6 +2244,7 @@
+ 	 *      we should try to keep the same serial. */
+ 	notify_keyboard_focus_in(&input->base, keys,
+ 				 STATE_UPDATE_AUTOMATIC);
++	sync_pointer_lock(input);
+ }
+ 
+ static void
+@@ -1991,11 +2265,12 @@
+ 	focus->keyboard_count--;
+ 	if (!focus->keyboard_count && focus->frame) {
+ 		frame_unset_flag(focus->frame, FRAME_FLAG_ACTIVE);
+-		if (frame_status(focus->frame) & FRAME_STATUS_REPAINT)
++		if (focus->frame && (frame_status(focus->frame) & FRAME_STATUS_REPAINT))
+ 			weston_output_schedule_repaint(&focus->base);
+ 	}
+ 
+ 	input->keyboard_focus = NULL;
++	sync_pointer_lock(input);
+ }
+ 
+ static void
+@@ -2088,6 +2363,15 @@
+ 
+ 	input->touch_focus = wl_surface_get_user_data(surface);
+ 	output = input->touch_focus;
++	if (input->look_touch)
++		return;
++	if (output && guest_pointer_locked(input)) {
++		input->look_touch = true;
++		input->look_touch_id = id;
++		input->look_x = x;
++		input->look_y = y;
++		return;
++	}
+ 	if (!first_touch && !input->touch_active)
+ 		return;
+ 
+@@ -2134,6 +2418,9 @@
+ 
+ 	input->touch_points--;
+ 
++	if (input->look_touch && id == input->look_touch_id)
++		input->look_touch = false;
++
+ 	if (!output)
+ 		return;
+ 
+@@ -2173,6 +2460,21 @@
+ 	y = wl_fixed_to_double(fixed_y);
+ 	timespec_from_msec(&ts, time);
+ 
++	if (input->look_touch) {
++		if (id == input->look_touch_id && output) {
++			double scale_x = 1.0, scale_y = 1.0;
++			if (output->parent.viewport && output->parent.lab_dest_w > 0 && !output->frame) {
++				scale_x = (double) lab_fixed_w / output->parent.lab_dest_w;
++				scale_y = (double) lab_fixed_h / output->parent.lab_dest_h;
++			}
++			send_look_motion(input, time, (x - input->look_x) * scale_x,
++					 (y - input->look_y) * scale_y);
++			input->look_x = x;
++			input->look_y = y;
++		}
++		return;
++	}
++
+ 	if (!output || !input->touch_active)
+ 		return;
+ 
+@@ -2248,7 +2550,26 @@
+ 		wl_pointer_add_listener(input->parent.pointer,
+ 					&pointer_listener, input);
+ 		weston_seat_init_pointer(&input->base);
++		if (input->backend->parent.cursor_shape_manager)
++			input->parent.cursor_shape = wp_cursor_shape_manager_v1_get_pointer(
++				input->backend->parent.cursor_shape_manager, input->parent.pointer);
++		if (input->backend->native_pointer) {
++			input->pointer_timer = wl_event_loop_add_timer(
++				wl_display_get_event_loop(input->backend->compositor->wl_display),
++				sync_pointer_lock, input);
++			if (input->pointer_timer) {
++				input->parent.relative_pointer = zwp_relative_pointer_manager_v1_get_relative_pointer(
++					input->backend->parent.relative_pointer_manager, input->parent.pointer);
++				zwp_relative_pointer_v1_add_listener(input->parent.relative_pointer,
++								    &relative_pointer_listener, input);
++			}
++		}
+ 	} else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && input->parent.pointer) {
++		input_release_relative_pointer(input);
++		if (input->parent.cursor_shape) {
++			wp_cursor_shape_device_v1_destroy(input->parent.cursor_shape);
++			input->parent.cursor_shape = NULL;
++		}
+ 		if (input->seat_version >= WL_POINTER_RELEASE_SINCE_VERSION)
+ 			wl_pointer_release(input->parent.pointer);
+ 		else
+@@ -2384,6 +2705,7 @@
+ static void
+ wayland_input_destroy(struct wayland_input *input)
+ {
++	input_release_relative_pointer(input);
+ 	if (input->touch_device)
+ 		weston_touch_device_destroy(input->touch_device);
+ 
+@@ -2396,6 +2718,8 @@
+ 		else
+ 			wl_keyboard_destroy(input->parent.keyboard);
+ 	}
++	if (input->parent.cursor_shape)
++		wp_cursor_shape_device_v1_destroy(input->parent.cursor_shape);
+ 	if (input->parent.pointer) {
+ 		if (input->seat_version >= WL_POINTER_RELEASE_SINCE_VERSION)
+ 			wl_pointer_release(input->parent.pointer);
+@@ -2513,9 +2837,13 @@
+ 	}
+ }
+ 
++static void parent_output_done(void *data, struct wl_output *output) {}
++static void parent_output_scale(void *data, struct wl_output *output, int32_t scale) {}
+ static const struct wl_output_listener output_listener = {
+-	wayland_parent_output_geometry,
+-	wayland_parent_output_mode
++    .geometry = wayland_parent_output_geometry,
++    .mode = wayland_parent_output_mode,
++    .done = parent_output_done,
++    .scale = parent_output_scale,
+ };
+ 
+ static void
+@@ -2627,6 +2955,19 @@
+ 	} else if (strcmp(interface, "wl_shm") == 0) {
+ 		b->parent.shm =
+ 			wl_registry_bind(registry, name, &wl_shm_interface, 1);
++	} else if (strcmp(interface, "wp_viewporter") == 0) {
++		b->parent.viewporter =
++			wl_registry_bind(registry, name, &wp_viewporter_interface, 1);
++	} else if (strcmp(interface, "zwp_pointer_constraints_v1") == 0) {
++		b->parent.pointer_constraints =
++			wl_registry_bind(registry, name, &zwp_pointer_constraints_v1_interface, 1);
++	} else if (strcmp(interface, "wp_cursor_shape_manager_v1") == 0) {
++		b->parent.cursor_shape_manager =
++			wl_registry_bind(registry, name, &wp_cursor_shape_manager_v1_interface, 1);
++		weston_log("Lab cursor: host compositor owns cursor shape\n");
++	} else if (strcmp(interface, "zwp_relative_pointer_manager_v1") == 0) {
++		b->parent.relative_pointer_manager =
++			wl_registry_bind(registry, name, &zwp_relative_pointer_manager_v1_interface, 1);
+ 	}
+ }
+ 
+@@ -2714,6 +3055,13 @@
+ 	if (b->parent.shm)
+ 		wl_shm_destroy(b->parent.shm);
+ 
++	if (b->parent.pointer_constraints)
++		zwp_pointer_constraints_v1_destroy(b->parent.pointer_constraints);
++	if (b->parent.relative_pointer_manager)
++		zwp_relative_pointer_manager_v1_destroy(b->parent.relative_pointer_manager);
++	if (b->parent.cursor_shape_manager)
++		wp_cursor_shape_manager_v1_destroy(b->parent.cursor_shape_manager);
++
+ 	if (b->parent.xdg_wm_base)
+ 		xdg_wm_base_destroy(b->parent.xdg_wm_base);
+ 
+@@ -2824,6 +3172,10 @@
+ 	b->parent.registry = wl_display_get_registry(b->parent.wl_display);
+ 	wl_registry_add_listener(b->parent.registry, &registry_listener, b);
+ 	wl_display_roundtrip(b->parent.wl_display);
++	b->native_pointer = getenv("LAB_NATIVE_POINTER") &&
++		strcmp(getenv("LAB_NATIVE_POINTER"), "1") == 0 &&
++		b->parent.pointer_constraints && b->parent.relative_pointer_manager;
++	weston_layer_set_position(&compositor->cursor_layer, WESTON_LAYER_POSITION_HIDDEN);
+ 
+ 	if (b->parent.shm == NULL) {
+ 		weston_log("Error: Failed to retrieve wl_shm from parent Wayland compositor\n");
+--- a/libweston/backend-wayland/meson.build
++++ b/libweston/backend-wayland/meson.build
+@@ -10,6 +10,14 @@
+ 	presentation_time_server_protocol_h,
+ 	xdg_shell_client_protocol_h,
+ 	xdg_shell_protocol_c,
++	'lab-viewporter-protocol.c',
++	pointer_constraints_unstable_v1_client_protocol_h,
++	pointer_constraints_unstable_v1_protocol_c,
++	relative_pointer_unstable_v1_client_protocol_h,
++	relative_pointer_unstable_v1_protocol_c,
++	cursor_shape_v1_client_protocol_h,
++	cursor_shape_v1_protocol_c,
++	tablet_unstable_v2_protocol_c,
+ ]
+ 
+ deps_wlwl = [
+--- a/protocol/meson.build
++++ b/protocol/meson.build
+@@ -22,6 +22,7 @@
+ 	[ 'fifo', 'staging', 'v1' ],
+ 	[ 'fullscreen-shell', 'unstable', 'v1' ],
+ 	[ 'fractional-scale', 'staging', 'v1' ],
++	[ 'cursor-shape', 'staging', 'v1' ],
+ 	[ 'input-method', 'unstable', 'v1' ],
+ 	[ 'input-timestamps', 'unstable', 'v1' ],
+ 	[ 'ivi-application', 'internal' ],
+--- a/libweston/input.c
++++ b/libweston/input.c
+@@ -4623,19 +4623,45 @@
+ 	}
+ }
+ 
++static const struct weston_pointer_grab_interface locked_pointer_grab_interface;
++
++static bool
++pointer_focus_matches_constraint(struct weston_pointer_constraint *constraint)
++{
++	struct weston_view *focus = constraint->pointer->focus;
++
++	if (!focus)
++		return false;
++	if (focus->surface == constraint->surface)
++		return true;
++	return constraint->grab.interface == &locked_pointer_grab_interface &&
++	       weston_surface_get_main_surface(focus->surface) == constraint->surface;
++}
++
++static bool
++locks_through_subsurface(struct weston_pointer_constraint *constraint)
++{
++	struct weston_view *focus = constraint->pointer->focus;
++
++	return focus && focus->surface != constraint->surface &&
++	       constraint->grab.interface == &locked_pointer_grab_interface &&
++	       weston_surface_get_main_surface(focus->surface) == constraint->surface;
++}
++
+ static void
+ enable_pointer_constraint(struct weston_pointer_constraint *constraint,
+ 			  struct weston_view *view)
+ {
+ 	assert(constraint->view == NULL);
+ 
+-	if (!constraint->pointer->focus ||
+-	    constraint->pointer->focus->surface != constraint->surface) {
++	if (!pointer_focus_matches_constraint(constraint)) {
+ 		weston_log("WARNING: Not enabling constraint because "
+ 			   "pointer focus doesn't match\n");
+ 		return;
+ 	}
+ 
++	weston_log("Lab constraint: enabled (%s)\n",
++		   view->surface == constraint->surface ? "window" : "sub-surface");
+ 	constraint->view = view;
+ 	pointer_constraint_notify_activated(constraint);
+ 	weston_pointer_start_grab(constraint->pointer, &constraint->grab);
+@@ -4725,21 +4751,33 @@
+ 			view = vit;
+ 		}
+ 	}
+-	if (view == NULL)
++	if (view == NULL && locks_through_subsurface(constraint) &&
++	    pointer->focus->click_to_activate_serial ==
++	    surface->compositor->activate_serial)
++		view = pointer->focus;
++	if (view == NULL) {
++		weston_log("Lab constraint: postponed, window not clicked\n");
+ 		return;
++	}
+ 
+ 	/* Postpone if surface doesn't have keyboard focus. */
+ 	keyboard = weston_seat_get_keyboard(seat);
+-	if (!keyboard || keyboard->focus != surface)
++	if (!keyboard || !keyboard->focus ||
++	    weston_surface_get_main_surface(keyboard->focus) != surface) {
++		weston_log("Lab constraint: postponed, no keyboard focus\n");
+ 		return;
++	}
+ 
+ 	weston_view_update_transform(view);
+ 	/* Postpone constraint if the pointer is not within the
+ 	 * constraint region.
+ 	 */
+ 	c = weston_coord_global_to_surface(view, pointer->pos);
+-	if (!is_within_constraint_region(constraint, c))
++	if (view->surface == surface &&
++	    !is_within_constraint_region(constraint, c)) {
++		weston_log("Lab constraint: postponed, pointer outside region\n");
+ 		return;
++	}
+ 
+ 	enable_pointer_constraint(constraint, view);
+ }
+@@ -4824,7 +4862,8 @@
+ {
+ 	struct weston_surface_activation_data *activation = data;
+ 	struct weston_pointer *pointer;
+-	struct weston_surface *focus = activation->view->surface;
++	struct weston_surface *focus =
++		weston_surface_get_main_surface(activation->view->surface);
+ 	struct weston_pointer_constraint *constraint =
+ 		container_of(listener, struct weston_pointer_constraint,
+ 			     surface_activate_listener);
+@@ -5001,12 +5040,16 @@
+ 
+ 	if (constraint) {
+ 		bool is_fullscreen = false;
++		weston_log("Lab constraint: client requested a %s\n",
++			   grab_interface == &locked_pointer_grab_interface ?
++			   "pointer lock" : "pointer confinement");
+ 		if (weston_surface_is_desktop_surface(surface)) {
+ 			struct weston_desktop_surface *desktop_surface;
+ 			desktop_surface = weston_surface_get_desktop_surface(surface);
+ 			is_fullscreen =  weston_desktop_surface_get_fullscreen(desktop_surface);
+ 		}
+-		if (is_fullscreen && !is_pointer_constraint_enabled(constraint)) {
++		if (is_fullscreen && pointer_focus_matches_constraint(constraint) &&
++		    !is_pointer_constraint_enabled(constraint)) {
+ 			weston_view_update_transform(pointer->focus);
+ 			weston_pointer_set_focus(pointer, pointer->focus);
+ 			enable_pointer_constraint(constraint, pointer->focus);
+@@ -5684,6 +5727,9 @@
+ {
+ 	struct weston_coord_global cg;
+ 	struct weston_coord_surface cs;
++	/* Activation can fail when focus changes during a fullscreen request. */
++	if (!constraint->view || !constraint->pointer)
++		return;
+ 
+ 	cs = weston_coord_global_to_surface(constraint->view,
+ 					    constraint->pointer->pos);
