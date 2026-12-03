@@ -305,6 +305,12 @@ fn classify_context(play: bool, map: bool, radial: bool, held: bool, optics: boo
 
 /// Keeps [`IN_MENU`], [`IN_MAP`], [`IN_WHEEL`], and [`IN_VEHICLE`] current, drives smooth vehicle
 /// steering ramps, and cleanly updates held keys across context switches.
+static FOCUS_RESET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn request_focus_reset() {
+    FOCUS_RESET.store(true, Ordering::Release);
+}
+
 fn watch_menus(base: usize) {
     let mut play_ptr = 0usize;
     let mut map_move_ptr = 0usize;
@@ -319,6 +325,14 @@ fn watch_menus(base: usize) {
         let ramp_running = STEER_RAMP.lock().unwrap_or_else(|p| p.into_inner()).active;
         std::thread::sleep(std::time::Duration::from_millis(if ramp_running { 16 } else { 50 }));
         let now = std::time::Instant::now();
+        if FOCUS_RESET.swap(false, Ordering::AcqRel) {
+            WALKING.store(false, Ordering::Relaxed);
+            *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            STEER_RAMP.lock().unwrap_or_else(|p| p.into_inner()).reset();
+            release_all_held();
+            IN_WHEEL.store(false, Ordering::Relaxed);
+            continue;
+        }
         if ramp_running {
             let next_lx = STEER_RAMP.lock().unwrap_or_else(|p| p.into_inner()).tick(now);
             if let Some(val) = next_lx {
@@ -674,6 +688,14 @@ fn resolve_active_sources(base: usize, actions: &[u32]) -> Option<(u32, Vec<(u32
     None
 }
 
+fn wheel_r_source(
+    found: Option<(u32, Vec<(u32, bool, f32)>)>,
+    expected: u32,
+) -> (u32, Vec<(u32, bool, f32)>) {
+    found.filter(|(_, sources)| sources.as_slice() == [(expected, false, 1.0)])
+        .unwrap_or_else(|| (0, vec![(expected, false, 1.0)]))
+}
+
 /// A key event, as the action it stands for: of the key's actions, the first the title has active
 /// right now (+0x158 bit 2), sent as that action's own pad source to the title's buffer, combining
 /// simultaneous held keys cleanly (so W+S / A+D never cancel each other dead on release).
@@ -708,7 +730,7 @@ unsafe fn translate(me: &Relay, e: &Event) {
         || action_active(find_action(base, RADIAL_SLOT_PREV, &mut 0))
         || action_active(find_action(base, SELECT_NEXT_WHEEL, &mut 0));
     let optics = !playing && !map && OpticsActions::default().active(base);
-    let (in_menu, _) = classify_context(playing, map, radial, wheel_hold_active(std::time::Instant::now()), optics);
+    let (in_menu, in_wheel) = classify_context(playing, map, radial, wheel_hold_active(std::time::Instant::now()), optics);
     // In play only the play actions; in a menu the menu actions first.
     let actions: Vec<u32> = if in_menu { menu.iter().chain(play.iter()).copied().collect() } else { play };
     let in_veh = !in_menu && IN_VEHICLE.load(Ordering::Relaxed);
@@ -774,7 +796,6 @@ unsafe fn translate(me: &Relay, e: &Event) {
             if held.iter().any(|h| h.key == key) {
                 return;
             }
-            let in_wheel = IN_WHEEL.load(Ordering::Relaxed);
             let wheel_override = if in_wheel {
                 match key {
                     // F -> console X (RLEFT = 0x3007), R -> console Y (RUP = 0x3004).
@@ -806,8 +827,16 @@ unsafe fn translate(me: &Relay, e: &Event) {
             let resolved = wheel_override
                 .as_ref()
                 .and_then(|(ids, fallback)| {
-                    resolve_active_sources(base, ids)
-                        .or_else(|| Some((0, vec![(*fallback, false, 1.0)])))
+                    // R must produce the wheel's Y button even when a generic
+                    // active frontend action resolves to a different source.
+                    // Preserve F's existing action resolution (known working).
+                    if key == u32::from(b'R') {
+                        let found = resolve_active_sources(base, ids);
+                        Some(wheel_r_source(found, *fallback))
+                    } else {
+                        resolve_active_sources(base, ids)
+                            .or_else(|| Some((0, vec![(*fallback, false, 1.0)])))
+                    }
                 })
                 .or_else(|| resolve_active_sources(base, &actions));
             if let Some((id, sources)) = resolved {
@@ -1153,6 +1182,18 @@ pub fn start(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_r_uses_only_the_intended_face_button() {
+        let expected = 0x3004;
+        let correct = (17, vec![(expected, false, 1.0)]);
+        assert_eq!(wheel_r_source(Some(correct.clone()), expected), correct);
+        for found in [None, Some((19, vec![(0x3007, false, 1.0)])),
+            Some((20, vec![(expected, false, 1.0), (0x3007, false, 1.0)]))] {
+            assert_eq!(wheel_r_source(found, expected), (0, vec![(expected, false, 1.0)]));
+        }
+    }
+
 
     #[test]
     fn optical_camera_is_not_a_menu_when_walking_is_disabled() {

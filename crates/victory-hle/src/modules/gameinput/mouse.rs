@@ -583,8 +583,15 @@ pub(in crate::modules) fn window_message(
         }
         wm::WM_SETFOCUS => acquire(hwnd),
         wm::WM_ACTIVATE if (wp as u16) != wm::WA_INACTIVE as u16 => acquire(hwnd),
-        wm::WM_ACTIVATEAPP if wp == 0 => release(hwnd),
-        wm::WM_KILLFOCUS | wm::WM_ENTERSIZEMOVE => release(hwnd),
+        wm::WM_ACTIVATEAPP if wp == 0 => {
+            victory_loader::keyboard_events::request_focus_reset();
+            release(hwnd);
+        }
+        wm::WM_KILLFOCUS => {
+            victory_loader::keyboard_events::request_focus_reset();
+            release(hwnd);
+        }
+        wm::WM_ENTERSIZEMOVE => release(hwnd),
         wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN => {
             WANTED.store(true, Relaxed);
             acquire(hwnd);
