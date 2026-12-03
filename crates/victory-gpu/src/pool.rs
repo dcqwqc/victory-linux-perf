@@ -113,6 +113,34 @@ fn rest() -> u64 {
     REST
 }
 
+/// `VICTORY_TEXTURE_FENCE_REST=<n>` (off unless set; 128 is [`crate::host`]'s
+/// lag for what it lets go): a texture's piece given back is used again once
+/// the card has finished `n` submissions past the newest that may name what
+/// it held, rested or not ([`REST`] stays for a card that finishes nothing).
+/// By the clock alone a piece rests five seconds whatever the card does:
+/// with the card nearly full, the sweep lets host copies go to give blocks
+/// back, their pieces rest, the blocks cannot go, new textures take new
+/// blocks, and more is let go (the rule of VIctory-xmem pull request #364,
+/// lucamzanon, written here for this pool). Staging buffers are the PC's
+/// memory and rest by the clock.
+fn fence_lag() -> u64 {
+    static LAG: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LAG.get_or_init(|| std::env::var("VICTORY_TEXTURE_FENCE_REST").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// For [`Pool::fence`], the textures': the newest submission that may name
+/// what is given back now (those the title made and the host has not begun
+/// get the next numbers, as [`crate::host::retire`] counts), and the newest
+/// such number the card is far enough past, if the rule is on.
+fn texture_fence() -> (u64, Option<u64>) {
+    let (started, finished) = crate::host::submissions();
+    let lag = fence_lag();
+    (started + crate::queue::queued(), if lag > 0 { finished.checked_sub(lag) } else { None })
+}
+
+/// Pieces used again by the card's progress before their rest was over.
+static FENCED: AtomicU64 = AtomicU64::new(0);
+
 fn now() -> u64 {
     crate::host::now_ms()
 }
@@ -256,8 +284,9 @@ struct Block<B> {
 struct Pool<B> {
     /// `None`: a block let go, its place to be used again.
     blocks: Vec<Option<Block<B>>>,
-    /// Pieces given back, and when each may be used again.
-    resting: VecDeque<(u64, Piece)>,
+    /// Pieces given back: when each may be used again by the clock, and the
+    /// newest submission that may name what it held ([`Pool::fence`]).
+    resting: VecDeque<(u64, u64, Piece)>,
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
@@ -266,6 +295,9 @@ struct Pool<B> {
     /// No new block is asked for before this time after one was refused
     /// ([`Pool::grow`]).
     retry_growth_at: u64,
+    /// The mark of a piece given back now, and the newest mark that is free
+    /// whatever the clock says (`None`: by the clock alone).
+    fence: Option<fn() -> (u64, Option<u64>)>,
 }
 
 impl<B: Clone> Pool<B> {
@@ -274,7 +306,12 @@ impl<B: Clone> Pool<B> {
     }
 
     const fn with_rest(most: usize, rest_ms: fn() -> u64) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, rest_ms, retry_growth_at: 0 }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, rest_ms, retry_growth_at: 0, fence: None }
+    }
+
+    /// [`Pool::new`] whose pieces also come back by `fence`.
+    const fn fenced(most: usize, fence: fn() -> (u64, Option<u64>)) -> Pool<B> {
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, rest_ms: rest, retry_growth_at: 0, fence: Some(fence) }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -388,7 +425,8 @@ impl<B: Clone> Pool<B> {
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
-        self.resting.push_back((now + (self.rest_ms)(), piece));
+        let mark = self.fence.map_or(0, |fence| fence().0);
+        self.resting.push_back((now + (self.rest_ms)(), mark, piece));
     }
 
     /// Makes the pieces that rested long enough free, and returns empty
@@ -402,9 +440,17 @@ impl<B: Clone> Pool<B> {
     /// blocks so GPU heaps are retired asynchronously rather than unmapped live.
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) -> Vec<B> {
         let mut any = false;
-        while let Some(&(ready, piece)) = self.resting.front()
-            && ready <= now
+        // (Both grow along the queue: what is in front is free first.)
+        let through = self.fence.and_then(|fence| fence().1);
+        while let Some(&(ready, mark, piece)) = self.resting.front()
+            && (ready <= now || through.is_some_and(|through| mark <= through))
         {
+            if ready > now {
+                let n = FENCED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n.is_power_of_two() {
+                    tracing::info!(n, "texture pieces used again once the card was through with them, before their rest was over (VICTORY_TEXTURE_FENCE_REST)");
+                }
+            }
             self.resting.pop_front();
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
@@ -442,7 +488,7 @@ struct Upload(ID3D12Resource, *mut u8);
 // SAFETY: the mapping is written by the owners of its pieces, each its own.
 unsafe impl Send for Upload {}
 
-static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(64));
+static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::fenced(64, texture_fence));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::with_rest(STAGING_KEPT, staging_rest));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
@@ -958,6 +1004,35 @@ mod tests {
         assert!(pool.take(BLOCK, 65536, 30, make).is_none());
         let mut none: Pool<u32> = Pool::new(SPARE);
         assert!(none.take(65536, 65536, 0, || None).is_none());
+    }
+
+    /// A piece the card is through with is used again before its rest is
+    /// over; one submission short of that it rests, and a block is made.
+    #[test]
+    fn a_piece_the_card_is_through_with_does_not_wait_for_the_clock() {
+        static MARK: AtomicU64 = AtomicU64::new(0);
+        static THROUGH: AtomicU64 = AtomicU64::new(0);
+        fn fence() -> (u64, Option<u64>) {
+            (MARK.load(Ordering::Relaxed), Some(THROUGH.load(Ordering::Relaxed)))
+        }
+        let mut pool: Pool<u32> = Pool::fenced(4, fence);
+        let made = std::cell::Cell::new(0u32);
+        let mut make = || {
+            made.set(made.get() + 1);
+            Some(made.get())
+        };
+        let (first, _, _) = pool.take(BLOCK / 2, 1, 0, &mut make).unwrap();
+        let (_second, _, _) = pool.take(BLOCK / 2, 1, 0, &mut make).unwrap();
+        assert_eq!(made.get(), 1);
+        MARK.store(10, Ordering::Relaxed);
+        pool.give(first, 0);
+        THROUGH.store(9, Ordering::Relaxed);
+        let (_third, _, _) = pool.take(BLOCK / 2, 1, 1, &mut make).unwrap();
+        assert_eq!(made.get(), 2, "the card is not through with it: it rests");
+        THROUGH.store(10, Ordering::Relaxed);
+        let (fourth, _, _) = pool.take(BLOCK / 2, 1, 1, &mut make).unwrap();
+        assert_eq!(made.get(), 2, "no block made");
+        assert_eq!((fourth.block, fourth.start), (first.block, first.start));
     }
 
     /// A staging pool with a short rest (`VICTORY_STAGING_REST_MS`) uses a
