@@ -788,6 +788,22 @@ fn reserve(base: usize) -> bool {
     }
 }
 
+/// `VICTORY_LAZY_TOUCH=1`: a page made real is read once at its first byte
+/// before it is handed back. The kernel fills the processor's page table
+/// forward from the address a fault lands on, sixteen 4 KiB pages at most
+/// (TTM's prefault): from the first byte that is the whole 64 KiB page in one
+/// fault, where the title's own touches, anywhere in the page, come back for
+/// the rest of it. Each fault waits for the card's address space while a
+/// submission holds it. On the camera sweep (2026-12-03, one run each) the
+/// title's main thread took 1.18 faults a page made real against 1.94, its
+/// faults on a page already faulted fell from 132,000 to 19,000, the time in
+/// faults from 27.8 to 13.4 s and those of 5 ms or more from 1,171 to 470.
+/// Off by default until its frame times are compared.
+fn touch_made() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_TOUCH").is_some_and(|v| v == "1"))
+}
+
 fn make(entry: u64, base: usize) -> bool {
     let Some(um) = get() else {
         return false;
@@ -818,6 +834,10 @@ fn make(entry: u64, base: usize) -> bool {
     }
     let mut old = 0;
     unsafe { mem::VirtualProtect(base as *const c_void, K64, mem::PAGE_READWRITE, &mut old) };
+    if touch_made() {
+        // SAFETY: the page was mapped readable and writable just above.
+        unsafe { (base as *const u8).read_volatile() };
+    }
     true
 }
 

@@ -81,6 +81,7 @@ Put them in `run.conf` or on the command line (`./run.sh play KEY=VAL`, `./play.
 | `VICTORY_MOUSE_SENS` | `1` | mouse look sensitivity multiplier |
 | `VICTORY_PAD_DEADZONE` | `0` | a dead zone on the pads' sticks, a share of their travel (0 to 1); `0`: only the title's own |
 | `VICTORY_LAZY` | on | `0`: map the title's pages whole instead of lazily |
+| `VICTORY_LAZY_TOUCH` | off | `1`: a page of the title's mapped at its first touch is read once at its first byte, so the kernel fills in the whole page in one fault (about half the time the title's main thread spends in such faults on the camera sweep; frame times not yet compared) |
 | `VICTORY_PORT_HEAP` | on | `0`: Windows heap instead of mimalloc |
 | `VICTORY_QUAD_BRANCHES` | on | `0`: no quad-wide pixel shader branches under WQM |
 | `VICTORY_EARLY_ALL` | off | `1`: prepare every pipeline when the title creates it (fewer hitches) |
