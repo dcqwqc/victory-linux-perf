@@ -1294,8 +1294,15 @@ impl PreludeUpload {
     }
 
     /// A refresh has no consumer if every part would be left out of the
-    /// upload. Include only copies in lists strictly before this one.
+    /// upload. Include only copies in lists strictly before this one. Only
+    /// with `VICTORY_SKIP_COVERED=1` (xmem pull request #248; off by default:
+    /// no gain on the camera sweep, 2026-12-03); else every refresh is made,
+    /// as before.
     pub(crate) fn needs_refresh(&self, earlier_in_submission: u64) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_SKIP_COVERED").is_some_and(|v| v == "1")) {
+            return true;
+        }
         let parts = self.staging.footprints.len();
         let first = self.staging.first - self.staging.level0;
         let mask = self.copy.gpu_written.before_upload(first, parts, earlier_in_submission);
