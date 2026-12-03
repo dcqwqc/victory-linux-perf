@@ -172,17 +172,20 @@ pub(super) struct MenuStepper {
     acc_x: i32,
     acc_y: i32,
     last_motion: u64,
+    pulse: u32,
+    until: u64,
 }
 
 impl MenuStepper {
     const STEP_X: i32 = 56;
     const STEP_Y: i32 = 42;
     const IDLE_US: u64 = 250_000;
+    // Give the title distinct press/release readings even at low frame rates.
+    const PRESS_US: u64 = 55_000;
+    const RELEASE_US: u64 = 35_000;
 
     pub(super) fn clear(&mut self) {
-        self.acc_x = 0;
-        self.acc_y = 0;
-        self.last_motion = 0;
+        *self = Self::default();
     }
 
     pub(super) fn step(&mut self, now_us: u64, (dx, dy): (i32, i32)) -> u32 {
@@ -191,27 +194,36 @@ impl MenuStepper {
             self.acc_y = 0;
         }
         if dx != 0 || dy != 0 {
-            self.acc_x = self.acc_x.saturating_add(dx);
-            self.acc_y = self.acc_y.saturating_add(dy);
+            self.acc_x = self.acc_x.saturating_add(dx).clamp(-Self::STEP_X * 3, Self::STEP_X * 3);
+            self.acc_y = self.acc_y.saturating_add(dy).clamp(-Self::STEP_Y * 3, Self::STEP_Y * 3);
             self.last_motion = now_us;
         }
-        let mut bits = 0u32;
-        if self.acc_y <= -Self::STEP_Y {
-            bits |= UP;
+        if now_us < self.until { return self.pulse; }
+        if self.pulse != 0 {
+            self.pulse = 0;
+            self.until = now_us.saturating_add(Self::RELEASE_US);
+            return 0;
+        }
+        let bits = if self.acc_y <= -Self::STEP_Y {
             self.acc_y += Self::STEP_Y;
             self.acc_x = 0;
+            UP
         } else if self.acc_y >= Self::STEP_Y {
-            bits |= DOWN;
             self.acc_y -= Self::STEP_Y;
             self.acc_x = 0;
+            DOWN
         } else if self.acc_x <= -Self::STEP_X {
-            bits |= LEFT;
             self.acc_x += Self::STEP_X;
             self.acc_y = 0;
+            LEFT
         } else if self.acc_x >= Self::STEP_X {
-            bits |= RIGHT;
             self.acc_x -= Self::STEP_X;
             self.acc_y = 0;
+            RIGHT
+        } else { 0 };
+        if bits != 0 {
+            self.pulse = bits;
+            self.until = now_us.saturating_add(Self::PRESS_US);
         }
         bits
     }
@@ -253,6 +265,8 @@ impl WheelStick {
 /// Snapshot returned to `gameinput.rs` in `VICTORY_NATIVE_INPUT=1` mode.
 #[derive(Default)]
 pub(super) struct NativeMouse {
+    /// The title owns the foreground mouse capture.
+    pub(super) focused: bool,
     /// Held mouse buttons bitmask: bit 0=LMB, 1=RMB, 2=MMB, 3=X1, 4=X2.
     pub(super) buttons: u8,
     /// Scroll wheel notches since previous poll (+up, -down).
@@ -803,11 +817,26 @@ pub(super) fn read_native() -> NativeMouse {
     let raw = std::mem::take(&mut state.raw_delta);
     let stick = state.motion.last_stick;
     NativeMouse {
+        focused: true,
         buttons,
         wheel,
         raw,
         stick,
     }
+}
+
+// Keep frame-sampled camera motion out of frontend and radial controls.
+fn route_frame_motion(mut pad: PadState, right_x: f32, right_y: f32,
+                      in_menu: bool, in_map: bool, in_wheel: bool) -> PadState {
+    if in_map {
+        if right_x.abs() > pad.left_x.abs() { pad.left_x = right_x; }
+        if right_y.abs() > pad.left_y.abs() { pad.left_y = right_y; }
+        return pad;
+    }
+    if in_wheel || in_menu { return pad; }
+    if right_x.abs() > pad.right_x.abs() { pad.right_x = right_x; }
+    if right_y.abs() > pad.right_y.abs() { pad.right_y = right_y; }
+    pad
 }
 
 /// Called directly from `IGameInput::GetCurrentReading` when the title polls
@@ -827,27 +856,7 @@ pub(super) fn sample_for_frame(base: PadState) -> PadState {
         let in_menu = victory_loader::keyboard_events::IN_MENU.load(Relaxed);
         let in_map = victory_loader::keyboard_events::IN_MAP.load(Relaxed);
         let in_wheel = victory_loader::keyboard_events::IN_WHEEL.load(Relaxed);
-        let mut pad = base;
-        if in_menu && in_map {
-            if right_x.abs() > pad.left_x.abs() {
-                pad.left_x = right_x;
-            }
-            if right_y.abs() > pad.left_y.abs() {
-                pad.left_y = right_y;
-            }
-            return pad;
-        }
-        if in_wheel || in_menu {
-            return pad;
-        }
-        // Never clobber an active physical gamepad's right stick with zero mouse delta.
-        if right_x.abs() > pad.right_x.abs() {
-            pad.right_x = right_x;
-        }
-        if right_y.abs() > pad.right_y.abs() {
-            pad.right_y = right_y;
-        }
-        return pad;
+        return route_frame_motion(base, right_x, right_y, in_menu, in_map, in_wheel);
     }
     // Replace only the right stick if the keyboard/fallback wasn't holding I/J/K/L,
     // otherwise keep whichever has larger magnitude.
@@ -864,6 +873,54 @@ pub(super) fn sample_for_frame(base: PadState) -> PadState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_motion_routes_to_map_or_camera_but_not_frontend() {
+        let map = route_frame_motion(PadState::default(), 0.6, -0.3, false, true, true);
+        assert_eq!((map.left_x, map.left_y), (0.6, -0.3));
+        assert_eq!((map.right_x, map.right_y), (0.0, 0.0));
+        for (menu, wheel) in [(true, false), (false, true)] {
+            let p = route_frame_motion(PadState::default(), 0.6, -0.3, menu, false, wheel);
+            assert_eq!((p.left_x, p.left_y, p.right_x, p.right_y), (0.0, 0.0, 0.0, 0.0));
+        }
+        let camera = route_frame_motion(PadState::default(), 0.6, -0.3, false, false, false);
+        assert_eq!((camera.right_x, camera.right_y), (0.6, -0.3));
+    }
+
+    #[test]
+    fn menu_mouse_steps_are_distinct_press_release_pulses() {
+        let mut m = MenuStepper::default();
+        assert_eq!(m.step(1_000, (0, 84)), DOWN);
+        assert_eq!(m.step(30_000, (0, 0)), DOWN);
+        assert_eq!(m.step(56_000, (0, 0)), 0);
+        assert_eq!(m.step(80_000, (0, 0)), 0);
+        assert_eq!(m.step(91_000, (0, 0)), DOWN);
+        assert_eq!(m.step(146_000, (0, 0)), 0);
+        assert_eq!(m.step(181_000, (0, 0)), 0);
+    }
+
+    #[test]
+    fn menu_mouse_clear_and_idle_discard_old_navigation() {
+        let mut m = MenuStepper::default();
+        assert_eq!(m.step(100, (10000, 0)), RIGHT);
+        m.clear();
+        assert_eq!(m.step(101, (0, 0)), 0);
+        assert_eq!(m.step(102, (0, -84)), UP);
+        assert_eq!(m.step(400_000, (0, 0)), 0);
+        assert_eq!(m.step(440_000, (0, 0)), 0);
+    }
+
+
+    #[test]
+    fn radial_selection_stays_bounded_and_clears() {
+        let mut w = WheelStick::default();
+        let (x, y) = w.step((1000, -1000), 1.0);
+        assert!((x.hypot(y) - 1.0).abs() < 1e-6);
+        let (nx, ny) = w.step((0, 0), 1.0);
+        assert!((nx - x).abs() < 1e-6 && (ny - y).abs() < 1e-6);
+        w.clear();
+        assert_eq!(w.step((0, 0), 1.0), (0.0, 0.0));
+    }
 
     #[test]
     fn direct_motion_responds_without_retaining_previous_direction() {

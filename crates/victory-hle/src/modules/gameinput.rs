@@ -875,6 +875,9 @@ struct State {
     /// Latched map zoom direction (1=RT in / 2=LT out) and expiry timestamp (us).
     #[cfg(windows)]
     zoom_hold: (u8, u64),
+    /// Last focused mouse route; scroll and radial state cannot cross routes.
+    #[cfg(windows)]
+    native_route: Option<(bool, bool, bool)>,
 }
 
 pub struct Hub {
@@ -940,6 +943,8 @@ impl Hub {
                 wheel_hold: (0, 0),
                 #[cfg(windows)]
                 zoom_hold: (0, 0),
+                #[cfg(windows)]
+                native_route: None,
             }),
             returned: Condvar::new(),
         }));
@@ -1050,6 +1055,16 @@ impl State {
             let in_menu = victory_loader::keyboard_events::IN_MENU.load(Ordering::Relaxed);
             let in_map = victory_loader::keyboard_events::IN_MAP.load(Ordering::Relaxed);
             let in_wheel = victory_loader::keyboard_events::IN_WHEEL.load(Ordering::Relaxed);
+            let in_menu = in_menu || in_map;
+            let in_wheel = in_wheel && !in_map;
+            let route = nm.focused.then_some((in_menu, in_map, in_wheel));
+            if route != self.native_route {
+                self.menu_stepper.clear();
+                self.wheel_stick.clear();
+                self.wheel_hold = (0, 0);
+                self.zoom_hold = (0, 0);
+                self.native_route = route;
+            }
 
             // Mouse buttons 1..5 -> F13..F17 on the title's keyboard device.
             for (bit, (vk, scan)) in [
@@ -1115,7 +1130,10 @@ impl State {
             }
 
             let mut pad = PadState::default();
-            if in_menu && in_map {
+            if !nm.focused {
+                self.menu_stepper.clear();
+                self.wheel_stick.clear();
+            } else if in_menu && in_map {
                 self.wheel_stick.clear();
                 self.menu_stepper.clear();
                 pad.left_x = nm.stick[0];

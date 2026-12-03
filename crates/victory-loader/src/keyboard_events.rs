@@ -298,9 +298,22 @@ impl OpticsActions {
     }
 }
 
-fn classify_context(play: bool, map: bool, radial: bool, held: bool, optics: bool) -> (bool, bool) {
-    let wheel = !map && (radial || held);
-    (map || (!play && !wheel && !optics), wheel)
+// Positive frontend evidence, adapted from VIctory-xmem's MENU_ACTIONS.
+const MENU_ACTIONS: [u32; 12] = [
+    joaat("INPUT_FRONTEND_ACCEPT"), joaat("INPUT_FRONTEND_CANCEL"),
+    joaat("INPUT_FRONTEND_UP"), joaat("INPUT_FRONTEND_DOWN"),
+    joaat("INPUT_GAME_MENU_ACCEPT"), joaat("INPUT_GAME_MENU_CANCEL"),
+    joaat("INPUT_GAME_MENU_UP"), joaat("INPUT_GAME_MENU_DOWN"),
+    joaat("INPUT_MAP_MENU_ACCEPT"), joaat("INPUT_MAP_MENU_CANCEL"),
+    joaat("INPUT_CURSOR_ACCEPT"), MAP_MOVE_ACTION,
+];
+
+static WHEEL_OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn classify_context(play: bool, map: bool, radial: bool, held: bool, nav: bool) -> (bool, bool) {
+    if map { return (true, false); }
+    let menu = !play && nav && !held;
+    (menu, !menu && (held || radial))
 }
 
 /// Keeps [`IN_MENU`], [`IN_MAP`], [`IN_WHEEL`], and [`IN_VEHICLE`] current, drives smooth vehicle
@@ -320,6 +333,8 @@ fn watch_menus(base: usize) {
     let mut rad_prev_ptr = 0usize;
     let mut rad_tab_ptr = 0usize;
     let mut optics_actions = OpticsActions::default();
+    let mut menu_ptrs = [0usize; MENU_ACTIONS.len()];
+    let mut was_wheel = false;
     let mut was_veh = false;
     loop {
         let ramp_running = STEER_RAMP.lock().unwrap_or_else(|p| p.into_inner()).active;
@@ -331,6 +346,8 @@ fn watch_menus(base: usize) {
             STEER_RAMP.lock().unwrap_or_else(|p| p.into_inner()).reset();
             release_all_held();
             IN_WHEEL.store(false, Ordering::Relaxed);
+            WHEEL_OPENED.store(false, Ordering::Relaxed);
+            was_wheel = false;
             continue;
         }
         if ramp_running {
@@ -353,7 +370,14 @@ fn watch_menus(base: usize) {
             || action_active(find_action(base, RADIAL_SLOT_PREV, &mut rad_prev_ptr))
             || action_active(find_action(base, SELECT_NEXT_WHEEL, &mut rad_tab_ptr));
         let optics = !map && !playing && optics_actions.active(base);
-        let (menu, wheel) = classify_context(playing, map, radial, wheel_hold_active(now), optics);
+        let nav = MENU_ACTIONS.iter().zip(menu_ptrs.iter_mut())
+            .any(|(&id, cached)| action_active(find_action(base, id, cached)));
+        let opener = *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner());
+        if !radial && opener.is_none() {
+            WHEEL_OPENED.store(false, Ordering::Relaxed);
+        }
+        let (menu, wheel) = classify_context(playing, map,
+            radial && WHEEL_OPENED.load(Ordering::Relaxed), wheel_hold_active(now), nav);
         let veh = !menu && action_active(find_action(base, VEH_ACCEL_ACTION, &mut veh_ptr));
         let optics = optics && !wheel && !veh;
         let optics_changed = OPTICS_ACTIVE.swap(optics, Ordering::Relaxed) != optics;
@@ -365,13 +389,15 @@ fn watch_menus(base: usize) {
         if menu_changed || map_changed || wheel_changed || optics_changed {
             tracing::info!(target: "keyboard_events", menu, map, wheel, veh, optics, "input context changed");
         }
-        if menu_changed {
+        if menu_changed || map_changed || wheel != was_wheel {
             WALKING.store(false, Ordering::Relaxed);
-            if !wheel_hold_active(now) {
+            STEER_RAMP.lock().unwrap_or_else(|p| p.into_inner()).reset();
+            let keep = if wheel { opener.map(|(key, _, _)| key) } else { None };
+            if !wheel {
                 *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = None;
-                STEER_RAMP.lock().unwrap_or_else(|p| p.into_inner()).reset();
-                release_all_held();
+                if menu { WHEEL_OPENED.store(false, Ordering::Relaxed); }
             }
+            release_held_except(keep);
         } else if veh != was_veh {
             if veh {
                 WALKING.store(false, Ordering::Relaxed);
@@ -380,6 +406,7 @@ fn watch_menus(base: usize) {
             }
             retranslate_held(base, menu);
         }
+        was_wheel = wheel;
         was_veh = veh;
     }
 }
@@ -480,11 +507,13 @@ fn send_pad_event(object: usize, handler: Handler, source: u32, kind: u32, value
 }
 
 /// Releases all held translated pad sources (e.g. when entering/exiting a menu so movement doesn't stick).
-fn release_all_held() {
+fn release_all_held() { release_held_except(None); }
+
+fn release_held_except(keep: Option<u32>) {
     let target = *RELAY_TARGET.lock().unwrap_or_else(|p| p.into_inner());
     let Some((object, handler)) = target else { return };
     let mut held = HELD.lock().unwrap_or_else(|p| p.into_inner());
-    let keys: Vec<u32> = held.iter().map(|h| h.key).collect();
+    let keys: Vec<u32> = held.iter().filter(|h| Some(h.key) != keep).map(|h| h.key).collect();
     for k in keys {
         apply_release(&mut held, k, |src, kind, val| send_pad_event(object, handler, src, kind, val));
     }
@@ -711,7 +740,7 @@ unsafe fn translate(me: &Relay, e: &Event) {
         }
         if let Some((_, play, menu)) = map.entries.iter().find(|(k, _, _)| *k == key) {
             (play.clone(), menu.clone())
-        } else if arrow_dpad_source(key).is_some() {
+        } else if arrow_dpad_source(key).is_some() || e.kind == 11 {
             // Arrow keys are a fixed controller D-pad mapping; unlike normal
             // keys they do not need an action-list entry to resolve.
             (Vec::new(), Vec::new())
@@ -729,8 +758,9 @@ unsafe fn translate(me: &Relay, e: &Event) {
     let radial = action_active(find_action(base, RADIAL_SLOT_NEXT, &mut 0))
         || action_active(find_action(base, RADIAL_SLOT_PREV, &mut 0))
         || action_active(find_action(base, SELECT_NEXT_WHEEL, &mut 0));
-    let optics = !playing && !map && OpticsActions::default().active(base);
-    let (in_menu, in_wheel) = classify_context(playing, map, radial, wheel_hold_active(std::time::Instant::now()), optics);
+    let nav = !playing && MENU_ACTIONS.iter().any(|&id| action_active(find_action(base, id, &mut 0)));
+    let (in_menu, in_wheel) = classify_context(playing, map,
+        radial && WHEEL_OPENED.load(Ordering::Relaxed), wheel_hold_active(std::time::Instant::now()), nav);
     // In play only the play actions; in a menu the menu actions first.
     let actions: Vec<u32> = if in_menu { menu.iter().chain(play.iter()).copied().collect() } else { play };
     let in_veh = !in_menu && IN_VEHICLE.load(Ordering::Relaxed);
@@ -843,8 +873,10 @@ unsafe fn translate(me: &Relay, e: &Event) {
                 if matches!(id, OPEN_WHEEL_ACTION | OPEN_EMOTE_WHEEL | SELECT_ITEM_WHEEL) {
                     *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) =
                         Some((key, std::time::Instant::now(), std::time::Duration::ZERO));
+                    WHEEL_OPENED.store(true, Ordering::Relaxed);
                     IN_WHEEL.store(true, Ordering::Relaxed);
                 } else if !in_menu && id == VEH_RADIO_ACTION && in_veh {
+                    WHEEL_OPENED.store(true, Ordering::Relaxed);
                     *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) = Some((
                         key,
                         std::time::Instant::now(),
@@ -1196,17 +1228,40 @@ mod tests {
 
 
     #[test]
-    fn optical_camera_is_not_a_menu_when_walking_is_disabled() {
-        assert_eq!(classify_context(false, false, false, false, true), (false, false));
-        assert_eq!(classify_context(false, false, false, false, false), (true, false));
-        assert_eq!(classify_context(true, false, false, false, false), (false, false));
+    fn raw_keyboard_forwarding_survives_no_translation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static RECEIVED: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn receiver(_: *mut c_void, _: *const Event) {
+            RECEIVED.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut buffer = vec![0u64; BUFFER_COUNT / 8 + 1];
+        let mut relay_state = Relay {
+            object: buffer.as_mut_ptr().cast(),
+            handler: receiver,
+            forward: true,
+        };
+        // A missing action table must not swallow a raw press or release.
+        let source = 0xfe00;
+        for kind in [7, 11] {
+            let e = Event { source, kind, extra: 0, value: if kind == 7 { 1.0 } else { 0.0 } };
+            unsafe { relay((&mut relay_state as *mut Relay).cast(), &e) };
+        }
+        assert_eq!(RECEIVED.load(Ordering::Relaxed), 2);
     }
 
     #[test]
-    fn map_and_radial_contexts_take_precedence_over_optical_look() {
+    fn menu_requires_positive_frontend_evidence() {
+        assert_eq!(classify_context(false, false, false, false, false), (false, false));
+        assert_eq!(classify_context(false, false, false, false, true), (true, false));
+        assert_eq!(classify_context(true, false, false, false, true), (false, false));
+    }
+
+    #[test]
+    fn map_and_wheel_are_mutually_exclusive() {
         assert_eq!(classify_context(false, true, true, true, true), (true, false));
-        assert_eq!(classify_context(false, false, true, false, true), (false, true));
+        assert_eq!(classify_context(false, false, true, false, false), (false, true));
         assert_eq!(classify_context(false, false, false, true, true), (false, true));
+        assert_eq!(classify_context(false, false, true, false, true), (true, false));
     }
 
     /// Ids read from the title's action table (bindings dump 2026-11-27).
