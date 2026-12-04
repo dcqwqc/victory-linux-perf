@@ -143,7 +143,6 @@ Put them in `run.conf` or on the command line (`./run.sh play KEY=VAL`, `./play.
 | `VICTORY_AMBIENT_ALPHA` | `1` | dust, smoke and glass indoors: their light volume is held to this multiple of the light around, so the walls' sky light does not turn them into white specks and haze (`0`: the title's own; with ray tracing off) |
 | `VICTORY_DSTORAGE_CACHE_MB` | `2048` (`run.sh`) | MiB of the title's decoded file reads kept and copied again when asked for again (`0`: none); about 6,700 a second come from it while the camera turns |
 | `VICTORY_RECORDS` | on | `0`: descriptor records off |
-| `VICTORY_STAND_IN_REMAKE` | auto | stand-in views made anew, not copied (auto: where the host's views are 64 bytes) |
 | `VICTORY_TITLE_WATCHDOG` | off | `1`: the title's hang handlers (a cross-queue wait's and its heartbeat watchdog) stop the run as on the console |
 | `VICTORY_SKIP_BINK` | off | `1`: skip the title's movies that play once (logos, intro); `all`: the looping menu backgrounds too (they stay dark) |
 | `VICTORY_SKIP_INTRO` | off | `1`: skip only the intro movie, straight to the menu; the other movies play |

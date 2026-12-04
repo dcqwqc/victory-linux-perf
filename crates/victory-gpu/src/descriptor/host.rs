@@ -3256,58 +3256,52 @@ impl HostHeap {
         if !is_texture_view(&old) || !(kin == Kin::Same || crate::resource::room_lately() && kin.kept(keep_shown())) {
             return false;
         }
-        let Some(host) = host() else {
+        self.stand_in_as(to, from, shown, &old)
+    }
+
+    /// The rest of [`HostHeap::stand_in`]: `old` is the view `from` was made
+    /// from (record `shown`). The new slot shows the very host resource
+    /// `from` holds, or nothing: a texture's current copy may be one just
+    /// made, which lists in flight must not find ([`show_new_later`]), and a
+    /// copy made here would be shown at once. Every device loss of the
+    /// tester's kind was a read of such a copy.
+    fn stand_in_as(&self, to: u32, from: u32, shown: u64, old: &View) -> bool {
+        use windows::core::Interface;
+        let not = |why: usize| {
+            STOOD_NOT[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            false
+        };
+        let Some(held) = self.kept_in(from) else {
             return false;
         };
+        let Some(current) = current_copy(old) else {
+            return not(NO_COPY);
+        };
+        if current.texture.as_raw() != held.as_raw() {
+            return not(if crate::pool::begun_before(&current.texture).is_some() { UNSEEN } else { OTHER });
+        }
         let _made = self.made.lock(to);
         if self.made.get(to).unwrap_or(0) != 0 {
             return false;
         }
-        // What the new slot keeps is what its view was made of. It was what
-        // `from` kept at this moment: `from` is released before this is
-        // called and not locked here, so another thread may have made it
-        // anew or put it to rest meanwhile, and the slot then showed a
-        // texture it did not hold, which nothing kept from being let go
-        // under it.
-        let kept = if self.stand_in_remake() {
-            // The old view is made anew in this thread's staging descriptor and put in place, as `make_at` does:
-            // a copy out of this heap, which is shader-visible, is not one D3D12 allows, and vkd3d-proton's copy
-            // for 64-byte descriptors (CopyDescriptorsSimple_embedded_64_16_packed) faults on such a source.
-            let Some(kept) = make_twinned(&old, self.at(to), None) else {
-                return false;
-            };
-            self.put(to);
-            kept
-        } else {
-            let kept = self.kept_in(from);
-            unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), self.cpu(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
-            // (A copy cannot say what it copied: left if `from` changed.)
-            if self.made.get(from).unwrap_or(0) != shown {
-                self.make_null(to);
-                return false;
-            }
-            kept
+        // Made anew rather than copied out of this heap: it is shader-visible,
+        // a source D3D12 does not allow, and vkd3d-proton's copy for 64-byte
+        // descriptors faults on one.
+        let Some(kept) = make_twinned(old, self.at(to), None) else {
+            return false;
         };
+        if kept.as_ref().map(Interface::as_raw) != Some(held.as_raw()) {
+            // Replaced or let go while it was made: made in place, the slot
+            // shows that now.
+            if staged(self.sampler, 0).is_none() {
+                self.make_null(to);
+            }
+            return not(CHANGED);
+        }
+        self.put(to);
         self.made.set(to, shown);
         self.keep(to, kept);
         true
-    }
-
-    /// Whether [`HostHeap::stand_in`] makes the old view anew rather than copying it out of this shader-visible
-    /// heap (`VICTORY_STAND_IN_REMAKE`; unset: when the host's view descriptors are 64 bytes, the layout whose
-    /// copy routine in vkd3d-proton faults on a shader-visible source; `=1` always, `=0` never).
-    fn stand_in_remake(&self) -> bool {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| {
-            let asked = std::env::var("VICTORY_STAND_IN_REMAKE").ok();
-            let on = match asked.as_deref().map(str::trim) {
-                Some("1") => true,
-                Some("0") => false,
-                _ => self.step == 64,
-            };
-            tracing::info!(on, descriptor_bytes = self.step, asked = asked.as_deref().unwrap_or("unset"), "stand-ins made anew rather than copied out of the shader-visible heap (VICTORY_STAND_IN_REMAKE)");
-            on
-        })
     }
 
     fn cell_key(&self, index: u32) -> Option<u64> {
@@ -4915,6 +4909,27 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
     make_twinned(view, at, None)
 }
 
+/// Stand-ins refused ([`HostHeap::stand_in_as`]), by why: the texture had no
+/// host copy, another one than the slot held, another one lists in flight
+/// must not find, or its copy changed while the view was made.
+pub(crate) static STOOD_NOT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+const NO_COPY: usize = 0;
+const OTHER: usize = 1;
+const UNSEEN: usize = 2;
+const CHANGED: usize = 3;
+
+/// The host copy the texture of `old` has now; nothing made, no level asked.
+fn current_copy(old: &View) -> Option<std::sync::Arc<crate::resource::HostTexture>> {
+    let texture = match old {
+        View::Shader(r, _) => *r as crate::object::This,
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            crate::resource::texture_at_made(u64::from(desc[10]) | u64::from(desc[11]) << 32, resource)?
+        }
+        _ => return None,
+    };
+    crate::resource::made_copy(texture)
+}
+
 /// [`make`]; `twin`: where the raw twin of a buffer view goes
 /// ([`raw_twins`]; a constant buffer's is the same view again, other views
 /// have none).
@@ -5833,6 +5848,44 @@ mod tests {
             assert!(neutral_for(&view(8), at).is_none());
             assert!(host.device.GetDeviceRemovedReason().is_ok());
         }
+    }
+
+    /// A stand-in shows the host copy the slot it stands in for holds, and
+    /// none other: once the texture has another copy it is refused and
+    /// makes none.
+    #[test]
+    fn a_stand_in_shows_only_what_its_slot_holds() {
+        use windows::core::Interface;
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if host().is_none() || !crate::resource::held_only() {
+            eprintln!("no host device: nothing checked");
+            return;
+        }
+        let Some(heap) = HostHeap::new(false, 4) else { return };
+        // 256x256 BC7, nine levels, as resource's level test.
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap();
+        // SAFETY: memory of our own that stays.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+        crate::resource::want_level(texture, 2);
+        let old = View::Shader(texture as usize, None);
+        let kept = make_twinned(&old, heap.at(0), None).unwrap();
+        heap.put(0);
+        heap.made.set(0, 1);
+        heap.keep(0, kept);
+        let held = heap.kept_in(0).unwrap();
+        let raw = |slot: u32| heap.kept_in(slot).map(|r| r.as_raw());
+
+        assert!(heap.stand_in_as(1, 0, 1, &old));
+        assert_eq!(raw(1), Some(held.as_raw()));
+
+        crate::resource::want_level(texture, 0);
+        let more = crate::resource::host_copy(texture).unwrap();
+        assert!(more.texture.as_raw() != held.as_raw());
+        assert!(!heap.stand_in_as(2, 0, 1, &old), "a stand-in on a copy its slot does not hold");
+        assert_eq!(raw(2), None);
+        assert_eq!(crate::resource::made_copy(texture).unwrap().serial, more.serial, "the stand-in made a copy");
     }
 
     /// Memory past the levels a slot's view shows is not its texture's.
