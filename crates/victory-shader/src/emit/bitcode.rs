@@ -481,36 +481,87 @@ impl Module {
         uniform(self, v, user, &mut 32)
     }
 
-    /// The count and residue of low bits that fix this i32 expression: the low `bits` bits of
-    /// `v` are `low`. Operations it does not follow leave every bit unknown, as `(0, 0)`.
-    pub fn low_bits_of(&self, v: V, depth: u8) -> (u32, u32) {
-        let integer = |v: V| match v {
+    /// Known bits of the low 32 bits of `v`: `(mask, value)` with `value & !mask == 0`, where
+    /// the bits set in `mask` are known and hold `value`. Walks `depth` operations deep.
+    fn known_bits(&self, v: V, depth: u8) -> (u32, u32) {
+        match v {
             V::Const(i) => match self.consts[i as usize].1 {
-                Const::Int(value) => Some(value as u32),
-                _ => None,
+                Const::Int(value) => (u32::MAX, value as u32),
+                _ => (0, 0),
             },
-            _ => None,
-        };
-        if let Some(value) = integer(v) {
-            return (32, value);
-        }
-        let V::Inst(i) = v else { return (0, 0) };
-        if depth == 0 {
-            return (0, 0);
-        }
-        let Op::Bin(op, a, b) = self.insts[i as usize].op else {
-            return (0, 0);
-        };
-        let Some(k) = integer(b) else { return (0, 0) };
-        let (bits, low) = self.low_bits_of(a, depth - 1);
-        match op {
-            Bin::And => (bits.max(k.trailing_zeros()), low & k),
-            Bin::Or => (bits.max((!k).trailing_zeros()), low | k),
-            Bin::Add => (bits, low.wrapping_add(k)),
-            Bin::Sub => (bits, low.wrapping_sub(k)),
-            Bin::Shl if k < 32 => ((bits + k).min(32), low << k),
+            V::Inst(i) if depth > 0 => match self.insts[i as usize].op {
+                Op::Bin(op, a, b) => {
+                    let (ma, va) = self.known_bits(a, depth - 1);
+                    let (mb, vb) = self.known_bits(b, depth - 1);
+                    match op {
+                        Bin::And => {
+                            let zero = (ma & !va) | (mb & !vb);
+                            let one = (ma & va) & (mb & vb);
+                            (zero | one, one)
+                        }
+                        Bin::Or => {
+                            let one = (ma & va) | (mb & vb);
+                            let zero = (ma & !va) & (mb & !vb);
+                            (zero | one, one)
+                        }
+                        Bin::Xor => {
+                            let m = ma & mb;
+                            (m, (va ^ vb) & m)
+                        }
+                        Bin::Shl if mb == u32::MAX && vb < 32 => {
+                            let low_zeros = if vb == 0 { 0 } else { (1u32 << vb) - 1 };
+                            ((ma << vb) | low_zeros, va << vb)
+                        }
+                        Bin::LShr if mb == u32::MAX && vb < 32 => {
+                            let high_zeros = if vb == 0 { 0 } else { !0u32 << (32 - vb) };
+                            ((ma >> vb) | high_zeros, va >> vb)
+                        }
+                        // The low bits known in both operands fix the low bits of the sum.
+                        Bin::Add | Bin::Sub => {
+                            let known = (!ma).trailing_zeros().min((!mb).trailing_zeros());
+                            if known == 0 {
+                                (0, 0)
+                            } else {
+                                let m = if known == 32 { u32::MAX } else { (1u32 << known) - 1 };
+                                let sum = if op == Bin::Add {
+                                    va.wrapping_add(vb)
+                                } else {
+                                    va.wrapping_sub(vb)
+                                };
+                                (m, sum & m)
+                            }
+                        }
+                        // A product's low bits follow from the known low bits of one operand,
+                        // and from the zeros at the bottom of the other.
+                        Bin::Mul => {
+                            let la = (!ma).trailing_zeros();
+                            let lb = (!mb).trailing_zeros();
+                            let za = (!ma | va).trailing_zeros();
+                            let zb = (!mb | vb).trailing_zeros();
+                            let known = (la + zb).min(lb + za).min(32);
+                            if known == 0 {
+                                (0, 0)
+                            } else {
+                                let m = if known == 32 { u32::MAX } else { (1u32 << known) - 1 };
+                                (m, va.wrapping_mul(vb) & m)
+                            }
+                        }
+                        _ => (0, 0),
+                    }
+                }
+                _ => (0, 0),
+            },
             _ => (0, 0),
         }
+    }
+
+    /// The count and residue of low bits fixed by this i32 expression: the low `bits` bits of
+    /// the value are `residue`. Unknown operations are left unconstrained.
+    pub fn low_bits_of(&self, v: V, depth: u8) -> (u32, u32) {
+        let (mask, value) = self.known_bits(v, depth);
+        let bits = (!mask).trailing_zeros();
+        let low = if bits == 32 { u32::MAX } else { (1u32 << bits) - 1 };
+        (bits, value & low)
     }
 
     pub fn type_of(&self, v: V) -> Ty {
@@ -1214,6 +1265,65 @@ mod tests {
         let before = m.bin(b, Bin::Sub, aligned, four);
         let (bits, residue) = m.low_bits_of(before, 8);
         assert_eq!((bits, residue & 63), (6, 60));
+    }
+
+    #[test]
+    fn known_bits_tracks_masked_shifts_lshr_xor_mul_and_sums() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let word = m.int(32);
+        let x = m.undef(word);
+        let y = m.undef(word);
+        let k31 = m.i32(31);
+        let k4 = m.i32(4);
+        let k16 = m.i32(16);
+        let k64 = m.i32(64);
+        let mask63 = m.i32(!63);
+        let or4 = m.i32(4);
+        let k2 = m.i32(2);
+
+        // The shift amount of GFX10 v_lshlrev_b32 is And(Const(4), 31).
+        let amount = m.bin(b, Bin::And, k4, k31);
+        let shl = m.bin(b, Bin::Shl, x, amount);
+        assert_eq!(m.low_bits_of(shl, 8), (4, 0));
+
+        // An aligned base plus a shifted index plus a constant offset.
+        let aligned = m.bin(b, Bin::And, y, mask63);
+        let sum = m.bin(b, Bin::Add, aligned, shl);
+        let sum = m.bin(b, Bin::Add, sum, k4);
+        assert_eq!(m.low_bits_of(sum, 8), (4, 4));
+
+        // A strided index plus an offset: x * 16 + 4.
+        let strided = m.bin(b, Bin::Mul, x, k16);
+        let strided = m.bin(b, Bin::Add, strided, k4);
+        assert_eq!(m.low_bits_of(strided, 8), (4, 4));
+
+        // (aligned | 4) >> 2: the low four bits are 0001.
+        let or = m.bin(b, Bin::Or, aligned, or4);
+        let shr = m.bin(b, Bin::LShr, or, k2);
+        assert_eq!(m.low_bits_of(shr, 8), (4, 1));
+
+        // ((x << 4) ^ 4) + 64: the low four bits are 0100.
+        let xor = m.bin(b, Bin::Xor, shl, k4);
+        let xor = m.bin(b, Bin::Add, xor, k64);
+        assert_eq!(m.low_bits_of(xor, 8), (4, 4));
+
+        // Every claim holds for concrete inputs.
+        for sx in [0u32, 1, 3, 7, 15, 0x1234_5678, u32::MAX] {
+            for sy in [0u32, 4, 63, 64, 0x8000_003F, u32::MAX] {
+                let cases = [
+                    (sum, (sy & !63).wrapping_add(sx << 4).wrapping_add(4)),
+                    (strided, sx.wrapping_mul(16).wrapping_add(4)),
+                    (shr, ((sy & !63) | 4) >> 2),
+                    (xor, ((sx << 4) ^ 4).wrapping_add(64)),
+                ];
+                for (expr, concrete) in cases {
+                    let (bits, residue) = m.low_bits_of(expr, 8);
+                    let mask = if bits == 32 { u32::MAX } else { (1u32 << bits) - 1 };
+                    assert_eq!(concrete & mask, residue, "soundness mismatch");
+                }
+            }
+        }
     }
 
     #[test]
