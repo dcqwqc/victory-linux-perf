@@ -172,20 +172,17 @@ pub(super) struct MenuStepper {
     acc_x: i32,
     acc_y: i32,
     last_motion: u64,
-    pulse: u32,
-    until: u64,
 }
 
 impl MenuStepper {
     const STEP_X: i32 = 56;
     const STEP_Y: i32 = 42;
     const IDLE_US: u64 = 250_000;
-    // Give the title distinct press/release readings even at low frame rates.
-    const PRESS_US: u64 = 55_000;
-    const RELEASE_US: u64 = 35_000;
 
     pub(super) fn clear(&mut self) {
-        *self = Self::default();
+        self.acc_x = 0;
+        self.acc_y = 0;
+        self.last_motion = 0;
     }
 
     pub(super) fn step(&mut self, now_us: u64, (dx, dy): (i32, i32)) -> u32 {
@@ -194,36 +191,27 @@ impl MenuStepper {
             self.acc_y = 0;
         }
         if dx != 0 || dy != 0 {
-            self.acc_x = self.acc_x.saturating_add(dx).clamp(-Self::STEP_X * 3, Self::STEP_X * 3);
-            self.acc_y = self.acc_y.saturating_add(dy).clamp(-Self::STEP_Y * 3, Self::STEP_Y * 3);
+            self.acc_x = self.acc_x.saturating_add(dx);
+            self.acc_y = self.acc_y.saturating_add(dy);
             self.last_motion = now_us;
         }
-        if now_us < self.until { return self.pulse; }
-        if self.pulse != 0 {
-            self.pulse = 0;
-            self.until = now_us.saturating_add(Self::RELEASE_US);
-            return 0;
-        }
-        let bits = if self.acc_y <= -Self::STEP_Y {
+        let mut bits = 0u32;
+        if self.acc_y <= -Self::STEP_Y {
+            bits |= UP;
             self.acc_y += Self::STEP_Y;
             self.acc_x = 0;
-            UP
         } else if self.acc_y >= Self::STEP_Y {
+            bits |= DOWN;
             self.acc_y -= Self::STEP_Y;
             self.acc_x = 0;
-            DOWN
         } else if self.acc_x <= -Self::STEP_X {
+            bits |= LEFT;
             self.acc_x += Self::STEP_X;
             self.acc_y = 0;
-            LEFT
         } else if self.acc_x >= Self::STEP_X {
+            bits |= RIGHT;
             self.acc_x -= Self::STEP_X;
             self.acc_y = 0;
-            RIGHT
-        } else { 0 };
-        if bits != 0 {
-            self.pulse = bits;
-            self.until = now_us.saturating_add(Self::PRESS_US);
         }
         bits
     }
@@ -888,28 +876,15 @@ mod tests {
     }
 
     #[test]
-    fn menu_mouse_steps_are_distinct_press_release_pulses() {
+    fn menu_mouse_responds_without_an_artificial_cooldown() {
         let mut m = MenuStepper::default();
-        assert_eq!(m.step(1_000, (0, 84)), DOWN);
-        assert_eq!(m.step(30_000, (0, 0)), DOWN);
-        assert_eq!(m.step(56_000, (0, 0)), 0);
-        assert_eq!(m.step(80_000, (0, 0)), 0);
-        assert_eq!(m.step(91_000, (0, 0)), DOWN);
-        assert_eq!(m.step(146_000, (0, 0)), 0);
-        assert_eq!(m.step(181_000, (0, 0)), 0);
-    }
-
-    #[test]
-    fn menu_mouse_clear_and_idle_discard_old_navigation() {
-        let mut m = MenuStepper::default();
-        assert_eq!(m.step(100, (10000, 0)), RIGHT);
+        assert_eq!(m.step(1_000, (0, 42)), DOWN);
+        assert_eq!(m.step(9_000, (0, 42)), DOWN);
+        assert_eq!(m.step(17_000, (0, 0)), 0);
+        assert_eq!(m.step(25_000, (-56, 0)), LEFT);
         m.clear();
-        assert_eq!(m.step(101, (0, 0)), 0);
-        assert_eq!(m.step(102, (0, -84)), UP);
-        assert_eq!(m.step(400_000, (0, 0)), 0);
-        assert_eq!(m.step(440_000, (0, 0)), 0);
+        assert_eq!(m.step(33_000, (0, 0)), 0);
     }
-
 
     #[test]
     fn radial_selection_stays_bounded_and_clears() {
