@@ -166,6 +166,8 @@ Put them in `run.conf` or on the command line (`./run.sh play KEY=VAL`, `./play.
 | `VICTORY_SWEEP_SETTLE` | off | `1`: the sweep of idle host objects first waits until the card has run everything sent (the card runs empty every 1.5 s, a long frame each time), as before |
 | `VICTORY_PANEL` | `1` | `compact` or `0`: the panel's initial state |
 | `SAFE` | `0` | `1`: conservative fallback switches |
+| `VICTORY_DSP_CONVOLUTION` | `auto` | convolution streams (reverb, TV and phone speakers): `auto` convolves each response in the layout it has (one in neither layout passes through dry), `samples` convolves every response as samples, `dry` passes blocks through, `0`: silent as before |
+| `VICTORY_DSP_IR_S` | `6` | seconds kept of each impulse response, faded over the last partition (a 6 s stereo response costs about 0.6 ms of mixer time per 1024-frame block) |
 | `MUTE` | `0` | `1`: no audio |
 | `VICTORY_AUDIO_RT` | `1` | `0`: the title's audio threads keep the priority Wine gives them. On: `tools/audio-rt.py` moves them to real-time priority (`SCHED_RR`) while the title plays, so a CPU the title saturates does not make the sound crackle with every frame dip. Needs a real-time limit (`ulimit -r`) of at least 10 |
 | `VICTORY_LATE_FENCE` | off | `1`: a queue's wait on a fence whose signal is already in the line of flights is met at once; its work goes to the card behind that signal instead of the sending thread waiting for the card to drain |
