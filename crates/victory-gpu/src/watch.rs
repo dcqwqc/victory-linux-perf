@@ -3006,7 +3006,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             if g.clean.contains(block) {
                 continue;
             }
-            if cover(&g, block, block + 1, None) {
+            if cleanable(block) && cover(&g, block, block + 1, None) {
                 g.clean.insert(block);
             }
         } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
@@ -5491,7 +5491,9 @@ mod tests {
     fn a_page_of_many_views_is_not_cleanable() {
         let (section, one, two) = two_views(BLOCK);
         assert!(cleanable(one / BLOCK), "two views: coverable");
-        let filler = one + (1 << 45);
+        // (Not where `a_page_of_many_views_is_guarded_one_view_at_a_time`
+        // puts its own: run together, each took the other's views away.)
+        let filler = one + (1 << 44);
         for n in 0..MANY_VIEWS {
             crate::inplace::title_memory_view(filler + n * BLOCK, BLOCK, section, 0);
         }
