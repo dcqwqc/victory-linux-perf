@@ -88,11 +88,12 @@ Playing on a 2560x1440 screen:
       the same as Series S at 1080p scaled by the window, sharper.
   ./play.sh VICTORY_OUTPUT=1920x1080 VICTORY_FFX_SCALE= VICTORY_LEGACY_UI=0
       Series S at 1080p (render 1280x720), scaled to the screen by the window.
+  ./play.sh PROFILE=x
+      Series X rendering 1280x720, FSR 4 Performance to 2560x1440: about
+      48 ms in the same sweep.
   ./play.sh CONSOLE=series-x VICTORY_FFX_SCALE=
       Series X rendering 1706x960, its own upscaler to 1440p: about 60 ms
-      median in the same sweep, the most detail (VICTORY_RENDER_SCALE=1.0:
-      native 1440p, hardly slower; the frame waits on the title's processor
-      work and on memory, not on pixels).
+      (VICTORY_RENDER_SCALE=1.0: native 1440p, about 70 ms).
   Series S renders at most 1280x720 at 2560x1440: larger renders run a title
   memory pool sized for Series S out at load.
 

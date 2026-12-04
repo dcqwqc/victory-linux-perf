@@ -26,27 +26,72 @@ Requirements:
 
 `./play.sh` is `./run.sh play` with the settings measured best: the Series S profile rendering 1280x720, the PC's FidelityFX upscaler (FSR 4.1 after `./setup.sh fsr4`, RDNA 2 and newer) to 2560x1440, write-combined title memory in VRAM, a borderless window and mouse look, uncapped. `./play.sh --help` lists each setting with its reason. Any `VAR=value` argument overrides one; plain `./run.sh play` uses the runtime's own defaults.
 
-On a 2560x1440 screen there are three working choices (median frame time while the camera turns through the open world):
+What `./play.sh` sets:
 
-| Command | Picture | Frame time |
-|---|---|---|
-| `./play.sh` | Series S, 1280x720 upscaled by FSR 4 to 1440p | ~47 ms |
-| `./play.sh VICTORY_OUTPUT=1920x1080 VICTORY_FFX_SCALE= VICTORY_LEGACY_UI=0` | Series S, 1080p output scaled to the screen | about the same |
-| `./play.sh CONSOLE=series-x VICTORY_FFX_SCALE=` | Series X, 1706x960 upscaled by its own upscaler to 1440p | ~60 ms |
+| Setting | Why |
+|---|---|
+| `CONSOLE=series-s` | the Series S profile: the fastest |
+| `VICTORY_OUTPUT=2560x1440`, `VICTORY_FFX_SCALE=0.5` | render 1280x720 (what Series S's memory pools hold), output 1440p |
+| `VICTORY_FIDELITYFX_HOST=1` | the PC's FidelityFX upscaler serves the title's: FSR 4.1 after `./setup.sh fsr4` |
+| `VICTORY_LEGACY_UI=1` | menus laid out on the 4K stage and scaled to the output |
+| `VICTORY_UNIFIED_VRAM_MB=10240`, `VICTORY_PHYSICAL_TO_CARD=1` | title memory in VRAM (sized for a 16 GB card) |
+| `VICTORY_EARLY_ALL=1` | pipelines prepared when the title creates them: fewer hitches |
+| `VICTORY_ASK_AHEAD_SCOPED=1` | an asking ahead about written pages holds only its own pages |
+| `VICTORY_WINDOW=borderless`, `VICTORY_KBM_PC=1`, `VICTORY_NATIVE_INPUT=0`, `VICTORY_ONE_PAD=1` | window and mouse look |
+
+Two words choose a whole set:
+
+| Argument | What it does |
+|---|---|
+| `PROFILE=x` | Series X rendering 1280x720, FSR 4 Performance to 2560x1440: `CONSOLE=series-x VICTORY_UPSCALER=7 VICTORY_PRELUDE_THREADS=4 VICTORY_TEXTURE_FENCE_REST=128`. On Series X the title picks its own upscaler unless `VICTORY_UPSCALER=7`, so `CONSOLE=series-x` alone never gets FSR |
+| `DETAIL=high`, `medium`, `low`, `lowest` | the title's detail switches (level of detail, small-object culling, shadows), from the stacks measured in VIctory-xmem pull request #211 |
+
+Switches that are faster in the camera sweep below and are not yet in `./play.sh` (not played with for long): add them to the command or to `run.conf`.
+
+| Switch | Effect |
+|---|---|
+| `VICTORY_PRELUDE_THREADS=4` | a submission's texture uploads are recorded by four threads |
+| `VICTORY_TILE_HEAP_S=1` | Series S asks for the Series X streaming heap (2.2 GiB more RAM) |
+| `VICTORY_TEXTURE_FENCE_REST=128` | a texture's piece is used again when the card is through with it, not five seconds later |
+
+On a 2560x1440 screen:
+
+| Command | Picture |
+|---|---|
+| `./play.sh` | Series S, 1280x720 upscaled by FSR 4 to 1440p |
+| `./play.sh VICTORY_OUTPUT=1920x1080 VICTORY_FFX_SCALE= VICTORY_LEGACY_UI=0` | Series S, 1080p output scaled to the screen |
+| `./play.sh PROFILE=x` | Series X, 1280x720 upscaled by FSR 4 Performance to 1440p |
+| `./play.sh CONSOLE=series-x VICTORY_FFX_SCALE=` | Series X, 1706x960 upscaled by its own upscaler to 1440p |
+| `./play.sh CONSOLE=series-x VICTORY_FFX_SCALE= VICTORY_RENDER_SCALE=1.0` | Series X, 2560x1440 native |
+| `./play.sh CONSOLE=series-x VICTORY_FSR_4K=performance` | Series X, 1920x1080 upscaled by FSR 4 Performance to 3840x2160 |
 
 ### Measured
 
-Ryzen 7 5800X3D, Radeon RX 6900 XT 16 GB on PCIe 3.0 x16 with Resizable BAR, Mesa 26.3.1 with `patches/mesa.patch`, Proton Experimental with a wineserver that keeps mapped views in a tree; open world from a 70 % save, median over 5-second samples:
+Ryzen 7 5800X3D, Radeon RX 6900 XT 16 GB on PCIe 3.0 x16 with Resizable BAR, Mesa 26.3.1 with `patches/mesa.patch`, Proton Experimental with a wineserver that keeps mapped views in a tree.
+
+The camera sweep: the open world from a 70 % save, the camera turning all the time (what comes into view changes every frame, so textures stream throughout), 36 one-second samples, uncapped, the window not in front. Frame times in ms; "long" is how many frames took 100 ms or more. One run each unless a range is given.
+
+| Setup | Mean | Median | 99th | Long |
+|---|---|---|---|---|
+| Series S, 1280x720 to 1080p with FSR 4.1.1 | 45.6–47.2 | | ~97 | 43–54 |
+| the same with `VICTORY_PRELUDE_THREADS=4 VICTORY_TILE_HEAP_S=1 VICTORY_TEXTURE_FENCE_REST=128` (four runs) | 40.1–41.0 | 40.3–41.3 | 80–84 | 13–24 |
+| Series X, `PROFILE=x`: 1280x720 to 1440p with FSR 4.1.1 Performance | 47.6 | 48.2 | 97.6 | 39 |
+| Series X, 1280x720 to 1440p with the title's own upscaler | 59.3 | 55.0 | 126.5 | 120 |
+| Series X, 2560x1440 native | 69.7 | 68.6 | 152.2 | 312 |
+| Series X, 2560x1440 native, `DETAIL=high` | 61.1 | 65.4 | 134.8 | 164 |
+| Series X, 1920x1080 to 3840x2160 with FSR 4.1.1 Performance | 59.3 | 59.8 | 127.4 | 158 |
+
+The Series X rows ran with `VICTORY_PRELUDE_THREADS=4 VICTORY_TEXTURE_FENCE_REST=128 VICTORY_ASK_AHEAD_SCOPED=1`. No run had a GPU fault.
+
+Earlier builds, by MangoHud or the log's 5-second medians:
 
 | Setup | Median | Notes |
 |---|---|---|
 | Series S, the earlier `./play.sh` settings (1080p output, 30 fps cap) | 33.5 ms | 34.0 ms before lazy mapping; standing, not turning |
 | Series S, 1280x720 to 1440p with FSR 4.1.1 | 45.8–48.0 ms p50 | camera turning, MangoHud, three runs |
 | Series X, 1706x960 to 1440p | 59.0–61.1 ms p50 | camera turning, MangoHud, two runs |
-| Series X, 2560x1440 native | 50.6 ms | p90 57.7 ms |
-| Series X, 2560x1440 upscaled vs native | 55.1 vs 55.3 ms | an earlier build; card time does not follow the pixel count |
 
-On this card the frame waits on the title's processor work and on memory traffic over PCIe, not on pixels: the console profile matters more than the resolution, and freeing VRAM for the game gains nothing (with the desktop's apps closed the same 1.65 GB of title memory sat in VRAM and the frames were no faster).
+On Series S the frame waits on the title's processor work and on memory traffic over PCIe more than on pixels. On Series X the pixels count: native 1440p is 22 ms a frame slower than a 1280x720 render upscaled by FSR 4, and the title's own upscaler costs 12 ms more than FSR 4 at the same render size.
 
 ## Controls
 
