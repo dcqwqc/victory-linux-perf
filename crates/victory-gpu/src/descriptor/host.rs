@@ -1600,11 +1600,21 @@ pub(crate) fn shown_bytes(at: u32, n: u32) -> Option<(u32, Vec<u8>, u32)> {
         let at = if at >= own && at < host.raw { host.raw } else { at };
         let stop = if at < own { own } else { end };
         let n = n.min(stop.saturating_sub(at));
-        if n == 0 || host.step != 32 {
+        // 64 bytes: vkd3d-proton's embedded descriptors (RDNA 2), whose
+        // first 32 are the image descriptor of the view, the rest the raw
+        // buffer one and metadata; `book` reads 32 a slot.
+        if n == 0 || !matches!(host.step, 32 | 64) {
             return None;
         }
-        let mut bytes = vec![0u8; n as usize * 32];
-        crate::host::read_into(host.cpu(at).ptr as *const u8, &mut bytes).then_some((at, bytes, end))
+        let step = host.step as usize;
+        let mut bytes = vec![0u8; n as usize * step];
+        if !crate::host::read_into(host.cpu(at).ptr as *const u8, &mut bytes) {
+            return None;
+        }
+        if step == 64 {
+            bytes = bytes.chunks(64).flat_map(|slot| &slot[..32]).copied().collect();
+        }
+        Some((at, bytes, end))
     })?
 }
 
