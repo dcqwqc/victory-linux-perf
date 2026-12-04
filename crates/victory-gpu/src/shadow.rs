@@ -867,6 +867,39 @@ fn remember_range(ranged: &mut Vec<(usize, usize, u64)>, range: (usize, usize, u
     ranged.push(range);
 }
 
+/// The latest asking after which one of `ranged` that holds `[from, to)` was
+/// taken whole (0: none).
+fn ranged_at(ranged: &[(usize, usize, u64)], from: usize, to: usize) -> u64 {
+    ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+}
+
+#[cfg(test)]
+mod ranged_tests {
+    use super::{ranged_at, remember_range};
+
+    /// With more than two kept, a buffer read through several views keeps
+    /// each one: the third view's range is still known after a fourth.
+    #[test]
+    fn more_views_taken_whole_are_remembered() {
+        let mut ranged = Vec::new();
+        for (i, at) in [0usize, 0x10000, 0x20000, 0x30000].into_iter().enumerate() {
+            remember_range(&mut ranged, (at, at + 0x8000, 10 + i as u64), 16);
+        }
+        assert_eq!(ranged_at(&ranged, 0x10000, 0x18000), 11);
+        assert_eq!(ranged_at(&ranged, 0x30000, 0x38000), 13);
+        // A range that holds two of them, newer, takes their place.
+        remember_range(&mut ranged, (0, 0x18000, 20), 16);
+        assert_eq!(ranged_at(&ranged, 0x10000, 0x18000), 20);
+        assert_eq!(ranged.len(), 3);
+        // Two kept: the last and the longest, as before.
+        let mut two = Vec::new();
+        for (i, at) in [0usize, 0x10000, 0x20000].into_iter().enumerate() {
+            remember_range(&mut two, (at, at + 0x8000, 10 + i as u64), 2);
+        }
+        assert_eq!(ranged_at(&two, 0x10000, 0x18000), 0);
+    }
+}
+
 /// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
 pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
     CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect()
@@ -1518,31 +1551,6 @@ fn trim_pool(pool: &mut Vec<Vec<u8>>, most: usize) -> Vec<Vec<u8>> {
 #[cfg(test)]
 mod pool_tests {
     use super::*;
-
-    /// With more than two kept, a buffer read through several views keeps
-    /// each one: the third view's range is still known after a fourth.
-    #[test]
-    fn more_views_taken_whole_are_remembered() {
-        let held = |r: &Vec<(usize, usize, u64)>, from: usize, to: usize| {
-            r.iter().filter(|x| x.0 <= from && to <= x.1).map(|x| x.2).max().unwrap_or(0)
-        };
-        let mut ranged = Vec::new();
-        for (i, at) in [0usize, 0x10000, 0x20000, 0x30000].into_iter().enumerate() {
-            remember_range(&mut ranged, (at, at + 0x8000, 10 + i as u64), 16);
-        }
-        assert_eq!(held(&ranged, 0x10000, 0x18000), 11);
-        assert_eq!(held(&ranged, 0x30000, 0x38000), 13);
-        // A range that holds two of them, newer, takes their place.
-        remember_range(&mut ranged, (0, 0x18000, 20), 16);
-        assert_eq!(held(&ranged, 0x10000, 0x18000), 20);
-        assert_eq!(ranged.len(), 3);
-        // Two kept: the last and the longest, as before.
-        let mut two = Vec::new();
-        for (i, at) in [0usize, 0x10000, 0x20000].into_iter().enumerate() {
-            remember_range(&mut two, (at, at + 0x8000, 10 + i as u64), 2);
-        }
-        assert_eq!(held(&two, 0x10000, 0x18000), 0);
-    }
 
     fn sizes(pool: &[Vec<u8>]) -> Vec<usize> {
         pool.iter().map(Vec::capacity).collect()
@@ -4638,8 +4646,7 @@ impl Shadow {
     /// The latest asking after which a range that holds `[from, to)` was
     /// taken whole (0: none is known). The caller holds `copied`'s lock.
     fn ranged(&self, from: usize, to: usize) -> u64 {
-        let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-        ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+        ranged_at(&self.ranged.lock().unwrap_or_else(|e| e.into_inner()), from, to)
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
