@@ -30,6 +30,15 @@ mod halves;
 
 type Why = &'static str;
 
+/// Whether `words` dwords from `offset` past an address whose low `bits` bits are `residue` lie
+/// in one 64 KiB page. The window must start word aligned and end inside the aligned block of
+/// `2^bits` bytes that holds its start; a block of at most 64 KiB is inside one page.
+fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
+    let alignment = 1u32 << bits.min(16);
+    let at = residue.wrapping_add_signed(offset) & (alignment - 1);
+    at % 4 == 0 && words * 4 <= alignment - at
+}
+
 /// Enable guarded DPP pixel quad reads with `1`, or those reads plus pixel
 /// `ds_swizzle` quad reads with `2`. Off by default.
 pub fn quad_guard_on() -> bool {
@@ -2990,6 +2999,13 @@ impl<'a> Lower<'a> {
             }
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
+                if super::cluster_guest_loads() {
+                    let grouped = self.try_guest_load_cluster(b, i);
+                    if grouped != 0 {
+                        i += grouped;
+                        continue;
+                    }
+                }
                 self.inst(b, i)?;
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     for j in i + 1..end {
@@ -3773,10 +3789,11 @@ impl<'a> Lower<'a> {
     /// With `store`, a page that is not to be written ([`super::shader::MEMORY_READ_ONLY`])
     /// is the null view.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
-        self.memory_view(lo, hi, guard, store, true)
+        self.memory_view(lo, hi, guard, store, true, 1)
     }
 
-    /// [`Self::memory`] with the handle's index nonuniform only when `nonuniform`.
+    /// [`Self::memory`] with the handle's index nonuniform only when `nonuniform`, and with
+    /// `notes` fault notes (a cluster of loads notes each of them).
     fn memory_view(
         &mut self,
         lo: V,
@@ -3784,6 +3801,7 @@ impl<'a> Lower<'a> {
         guard: Option<V>,
         store: bool,
         nonuniform: bool,
+        notes: usize,
     ) -> (V, V) {
         use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
         let c = self.cur;
@@ -3843,14 +3861,17 @@ impl<'a> Lower<'a> {
         let place = self.s.m.bin(c, Bin::Shl, place, k2);
         let void = self.s.t.void;
         let mask = self.s.m.i8(1);
-        self.s.op(
-            c,
-            "rawBufferStore.i32",
-            Attr::NoUnwind,
-            void,
-            140,
-            &[faults, place, iu, page, iu, iu, iu, mask, align],
-        );
+        // One fault note per load that the call stands for: a cluster is several loads.
+        for _ in 0..notes {
+            self.s.op(
+                c,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[faults, place, iu, page, iu, iu, iu, mask, align],
+            );
+        }
         self.end_guarded(noting, &[]);
         let c = self.cur;
         self.page_there = Some(self.s.m.cmp(c, pred::NE, copy, zero));
@@ -3925,6 +3946,156 @@ impl<'a> Lower<'a> {
         let (h, byte) = self.memory(sum, hi, guard, store);
         self.root_copy = Some(h);
         Some((h, byte))
+    }
+
+    /// Shares one directory lookup across consecutive loads from title memory that the shader
+    /// proves lie in one 64 KiB page (`VICTORY_CLUSTER_GUEST_LOADS=1`): the loads read one
+    /// window and each takes its own dwords from it. Returns how many instructions it lowered,
+    /// 0 for none. Every refusal comes before anything is emitted, so a refused cluster leaves
+    /// the translation as it was.
+    fn try_guest_load_cluster(&mut self, b: usize, i: usize) -> usize {
+        const MOST: usize = 8;
+        if self.s.pixel
+            || crate::spill::is_spilled(self.x.native)
+            || self.sections.contains_key(&b)
+        {
+            return 0;
+        }
+        let insts = &self.x.p.blocks[b].insts;
+        // A dword load of title memory at one address register pair, with no cache flags.
+        let guest_load = |j: usize| {
+            let inst: &Inst = insts.get(j)?;
+            if self.scalar.get(&(b, j))?.param != MEMORY {
+                return None;
+            }
+            let n: u8 = match inst.name() {
+                "global_load_dword" => 1,
+                "global_load_dwordx2" => 2,
+                "global_load_dwordx3" => 3,
+                "global_load_dwordx4" => 4,
+                _ => return None,
+            };
+            let Fields::Flat {
+                dst: Some(Operand::Vector { reg: dst, .. }),
+                addr: Some(Operand::Vector { reg: src, .. }),
+                saddr: None | Some(Operand::Scalar { code: NULL, .. }),
+                offset,
+                cache,
+                lds: false,
+                ..
+            } = inst.fields
+            else {
+                return None;
+            };
+            if cache != Default::default() || dst.checked_add(n - 1).is_none() {
+                return None;
+            }
+            let base = [inst.read(Reg::V(src))?, inst.read(Reg::V(src.checked_add(1)?))?];
+            Some((base, i32::from(offset), dst, n))
+        };
+        let Some((base, offset, ..)) = guest_load(i) else {
+            return 0;
+        };
+        let (Some(&Val::I32(lo)), Some(&Val::I32(hi))) =
+            (self.vals.get(&base[0]), self.vals.get(&base[1]))
+        else {
+            return 0;
+        };
+        let mask = self.x.st.guards[b][i];
+        if mask.is_some_and(|g| {
+            g != Bool::TRUE && g != Bool::FALSE && !self.bools.contains_key(&(self.cur, g))
+        }) {
+            return 0;
+        }
+        let (bits, residue) = self.s.m.low_bits_of(lo, 8);
+        // Per load: its dword offset from the first load, first register, dword count.
+        let mut loads = [(0u32, 0u8, 0u8); MOST];
+        let mut count = 0;
+        let mut end = offset;
+        let mut written = [false; 256];
+        for j in i..i + MOST {
+            let Some((next, start, dst, width)) = guest_load(j) else {
+                break;
+            };
+            let next_end = start + 4 * i32::from(width);
+            let span = next_end - offset;
+            let regs = usize::from(dst)..usize::from(dst) + usize::from(width);
+            if next != base
+                || self.x.st.guards[b][j] != mask
+                || start < end
+                || (start - offset) % 4 != 0
+                || span > 256
+                || !one_guest_page(bits, residue, offset, span as u32 / 4)
+                || written[regs.clone()].iter().any(|&w| w)
+            {
+                break;
+            }
+            written[regs].fill(true);
+            loads[count] = (((start - offset) / 4) as u32, dst, width);
+            count += 1;
+            end = next_end;
+        }
+        if count < 2 {
+            return 0;
+        }
+
+        // Every refusal is above this point. Below, only lowered values and a guard that is
+        // constant or already lowered in this block are used.
+        self.local_ok = false;
+        self.mask_ok = self.mask_data == MaskData::Console;
+        for value in base {
+            if self.phi_at.contains_key(&value) {
+                self.read_phis.insert(value);
+            }
+        }
+        let guard = self.memory_guard(b, i).expect("a proven cluster guard");
+        self.root_copy = None;
+        let (lo, hi) = self.address_plus(lo, hi, offset);
+        let (handle, start) = self.memory_view(lo, hi, guard, false, true, count);
+        let c = self.cur;
+        let (undef, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let res = self.s.t.res_ret;
+        let loads = &loads[..count];
+        let mut first = 0;
+        while first < count {
+            // Loads whose dwords follow on from the one before form a run: a read covers up
+            // to four of its dwords at a time.
+            let run_start = loads[first].0;
+            let mut run_end = run_start + u32::from(loads[first].2);
+            let mut next = first + 1;
+            while next < count && loads[next].0 == run_end {
+                run_end += u32::from(loads[next].2);
+                next += 1;
+            }
+            let mut at_load = first;
+            for at in (run_start..run_end).step_by(4) {
+                let width = (run_end - at).min(4);
+                let add = self.s.m.i32(4 * at);
+                let byte = self.s.m.bin(c, Bin::Add, start, add);
+                let lanes = self.s.m.i8((1u8 << width) - 1);
+                let value = self.s.op(
+                    c,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    res,
+                    139,
+                    &[handle, byte, undef, lanes, align],
+                );
+                for k in 0..width {
+                    let word = at + k;
+                    if word == loads[at_load].0 + u32::from(loads[at_load].2) {
+                        at_load += 1;
+                    }
+                    let (first_word, dst, _) = loads[at_load];
+                    let x = self.s.m.extract(c, value, k);
+                    let x = self.as_int(x);
+                    let reg = Reg::V(dst + (word - first_word) as u8);
+                    self.write(&insts[i + at_load], reg, x, guard);
+                }
+            }
+            first = next;
+        }
+        count
     }
 
     /// `global_load_*`, `global_store_*` and `global_atomic_*` on title
@@ -4162,7 +4333,7 @@ impl<'a> Lower<'a> {
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let (h, byte) = self.memory_view(lo, hi, None, false, nonuniform);
+            let (h, byte) = self.memory_view(lo, hi, None, false, nonuniform, 1);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
@@ -14700,6 +14871,31 @@ mod tests {
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
     use crate::{io, ir, resource, structure};
+
+    #[test]
+    fn grouped_guest_ranges_never_cross_a_page_or_read_an_extra_word() {
+        use super::one_guest_page;
+        for bits in 2..=16 {
+            let stride = 1u32 << bits;
+            for residue in [0, 4u32.min(stride - 4), stride - 4] {
+                for offset in [-64, -4, 0, 4, 28, 64] {
+                    for words in 2..=8 {
+                        if one_guest_page(bits, residue, offset, words) {
+                            for high in (0..(1 << 16)).step_by(stride as usize) {
+                                let start = (high + residue).wrapping_add_signed(offset);
+                                assert_eq!(start / 65536, (start + (words * 4 - 1)) / 65536);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(one_guest_page(6, 0, -32, 8));
+        assert!(one_guest_page(4, 0, 0, 4));
+        assert!(!one_guest_page(4, 0, 4, 4));
+        assert!(!one_guest_page(16, 65532, 0, 2));
+        assert!(!one_guest_page(16, 1, 0, 2));
+    }
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 

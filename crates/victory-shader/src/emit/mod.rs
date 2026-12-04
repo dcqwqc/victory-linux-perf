@@ -258,6 +258,15 @@ pub fn uniform_guest_loads() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_UNIFORM_GUEST_LOADS").is_some_and(|v| v == "1"))
 }
 
+/// Whether guest loads that the shader proves lie in one 64 KiB page share one directory lookup
+/// (`lower.rs` `try_guest_load_cluster`, up to eight loads at a time). Off unless
+/// `VICTORY_CLUSTER_GUEST_LOADS=1`: its GPU time is not measured on this fork yet. Part of the
+/// translation: the shader cache keys on it (`victory-gpu`'s does).
+pub fn cluster_guest_loads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CLUSTER_GUEST_LOADS").is_some_and(|v| v == "1"))
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a

@@ -90,6 +90,7 @@ Put them in `run.conf` or on the command line (`./run.sh play KEY=VAL`, `./play.
 | `VICTORY_NAN_GUARD` | off | `1`: clamp NaN and infinite pixel colours (re-run `./run.sh shaders`) |
 | `VICTORY_EARLY_DEPTH` | off | `1`: early depth test on eligible pixel shaders (re-run `./run.sh shaders`) |
 | `VICTORY_UNIFORM_GUEST_LOADS` | off | `1`: scalar loads from title memory take a uniform descriptor where their address is the same in every lane (re-run `./run.sh shaders`) |
+| `VICTORY_CLUSTER_GUEST_LOADS` | off | `1`: up to eight consecutive vector loads from title memory that the shader proves lie in one 64 KiB page share one directory lookup (re-run `./run.sh shaders`) |
 | `VICTORY_SMART_BARRIERS` | off | `1`: a wait for work that only read before flushes no cache (write after read); about 20 % fewer frames of 100 ms or more in the camera sweep, still being play-tested |
 | `VICTORY_MESH_ONE_DIM` | on | `0`: indirect mesh records multiplied by their y and z counts as before (sand and some terrain then render black) |
 | `VICTORY_TEXTURE_ROOM_PERCENT` | `86` | texture admission ceiling, % of the VRAM budget |
