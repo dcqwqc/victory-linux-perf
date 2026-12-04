@@ -67,7 +67,7 @@ On a 2560x1440 screen:
 
 ### Measured
 
-Ryzen 7 5800X3D, Radeon RX 6900 XT 16 GB on PCIe 3.0 x16 with Resizable BAR, Mesa 26.3.1 with `patches/mesa.patch`, and a **patched** Proton Experimental 11.0 (20261112) with both Wine patches of [Wine and Proton](#wine-and-proton). A stock Proton or GE-Proton has neither; how much slower it runs is not measured yet.
+Ryzen 7 5800X3D, Radeon RX 6900 XT 16 GB on PCIe 3.0 x16 with Resizable BAR, Mesa 26.3.1 with `patches/mesa.patch`, and a **patched** Proton Experimental 11.0 (20261112) with both Wine patches of [Wine and Proton](#wine-and-proton). GE-Proton 11-16, which has the view tree but not the write-watch patch, measured the same (see there).
 
 The camera sweep: the open world from a 70 % save, the camera turning all the time (what comes into view changes every frame, so textures stream throughout), 36 one-second samples, uncapped, the window not in front. Frame times in ms; "long" is how many frames took 100 ms or more. One run each unless a range is given.
 
@@ -203,7 +203,7 @@ How frame times, GPU timings (RGP), GPU memory (RMV) and the kernel's GPU schedu
 
 - **The easy route: GE-Proton 11-16 or newer** (install it with ProtonUp-Qt, or unpack `GE-Proton11-16-x86_64.tar.gz` from its releases into `~/.steam/steam/compatibilitytools.d`; then `PROTON=~/.steam/steam/compatibilitytools.d/GE-Proton11-16-x86_64`). It carries the same view tree in its own build (`patches/wine-hotfixes/em-fixups/0078-server-store-process-views-in-an-rb-tree.patch`). What it lacks is only `patches/wine-writewatch.patch`. Stock Proton Experimental and older GE-Proton have neither.
 - `./setup.sh` builds `patches/wine.patch` (another implementation of the same view tree, written for upstream Wine) into a `wineserver` **for system Wine only** (`USE_SYSTEM_WINE=1`). Neither Proton patch is applied by any script here. For a Proton you change yourself: copy its folder in `compatibilitytools.d`, build `wineserver` and `ntdll.so` from the same Wine source the Proton release was built from with `patches/wine-viewtree-proton.patch` and `patches/wine-writewatch.patch` applied, and replace them in `files/bin` and `files/lib/wine/x86_64-unix` of the copy. Point `PROTON` at the copy.
-- **How much the two patches are worth alone is not measured**: they were measured together with other changes. An A/B against stock GE-Proton is planned.
+- **Measured: GE-Proton 11-16 is as fast as the patched Proton.** Same build, same camera sweep, Series S: GE-Proton 11-16 44.4 and 39.6 ms a frame, the patched Proton 41.8 to 43.1 ms over six runs (mean 42.7). The write-watch patch shows no gain beyond that run-to-run spread; the view tree is in both.
 
 A crash in `ntdll.dll` (`RtlWakeAddressSingle`, a read near null) or a freeze
 at a random moment, minutes or hours in, is Wine's wait-on-address wake race,
