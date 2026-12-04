@@ -1519,10 +1519,10 @@ fn prelude_pieces(uploads: usize) -> usize {
 static PRELUDE_SPREAD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// `VICTORY_PARTS_ONE_CALL=1` (off by default; needs enhanced barriers): a
-/// flight's joined parts go to the queue in one call, a list that waits for
-/// everything before it between each two, instead of a call each. Upstream
-/// measured the graphics queue idle 2-8 ms a frame at the boundaries
-/// between kernel submissions; each call is one of those.
+/// flight's parts joined by `VICTORY_JOIN_PARTS` go to the queue in one
+/// call, a list that waits for everything before it between each two,
+/// instead of a call each. Upstream measured the graphics queue idle 2-8 ms
+/// a frame at the boundaries between kernel submissions; each call is one.
 fn parts_in_one_call() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {

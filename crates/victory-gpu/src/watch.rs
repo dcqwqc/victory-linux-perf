@@ -3031,15 +3031,13 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
 /// another range's) is left as it is, written: told so now, and looked at
 /// again at the next asking.
 fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::time::Duration) -> Vec<usize> {
-    // A remap brings its blocks at once, and a thousand of them walked under
-    // the lock alone freezes every thread that faults meanwhile: one hold of
-    // 167 ms was measured with a whole remap under it. Taken in parts, so a
-    // fault waits for a part and not for the whole (the sets change no
-    // block's protection, and a block is only touched by the thread mapping
-    // it, so parts may be taken apart). From VIctory-xmem ba02ef79a (delacor).
+    // The sets of what is where, a part at a time: a remap brings thousands
+    // of blocks at once, and walked under one hold every fault meanwhile
+    // waited for all of them (one hold of 167 ms was measured upstream,
+    // VIctory-xmem ba02ef79a, delacor). The sets change no block's
+    // protection, and only the thread mapping a block touches it here.
     const PER_HOLD: usize = 256;
     for part in came.chunks(PER_HOLD) {
-        // (Changes no block's protection: the sets of what is where.)
         let mut g = guards_timed();
         for &(block, view) in part {
             if g.absent.remove(block) && !view {
