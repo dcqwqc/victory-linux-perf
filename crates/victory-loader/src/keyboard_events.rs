@@ -111,6 +111,27 @@ fn interaction_cancel_actions(key: u32, playing: bool, menu: bool, vehicle: bool
     actions
 }
 
+// Phone and scripted interaction screens can expose script-pad actions
+// instead of the usual pause-menu actions. Keep the existing UI actions
+// first, and add only verified names from the action registry as fallbacks.
+fn ui_script_fallback(key: u32) -> &'static [u32] {
+    match key {
+        0x57 | 0x26 | 0x81 => const { &[joaat("INPUT_SCRIPT_PAD_UP")] },
+        0x53 | 0x28 | 0x82 => const { &[joaat("INPUT_SCRIPT_PAD_DOWN")] },
+        0x41 | 0x25 => const { &[joaat("INPUT_SCRIPT_PAD_LEFT")] },
+        0x44 | 0x27 => const { &[joaat("INPUT_SCRIPT_PAD_RIGHT")] },
+        0x20 | 0x0d | 0x7c => const { &[joaat("INPUT_SCRIPT_RDOWN")] },
+        0xa2 | 0xa3 | 0x08 | 0x1b => const { &[joaat("INPUT_SCRIPT_RRIGHT")] },
+        _ => &[],
+    }
+}
+
+fn interaction_focus_actions(key: u32, map: bool, wheel: bool, nav: bool, vehicle: bool) -> &'static [u32] {
+    if key == 0x7d && !map && !wheel && !nav && !vehicle {
+        const { &[joaat("INPUT_INTERACT_LOCKON")] }
+    } else { &[] }
+}
+
 // Context-specific lists override the generic gameplay order. The four
 // confirmation keys retain their regular footer fallbacks.
 fn context_actions(entries: &[KeyEntry], key: u32, menu: bool, vehicle: bool) -> Vec<u32> {
@@ -127,6 +148,9 @@ fn context_actions(entries: &[KeyEntry], key: u32, menu: bool, vehicle: bool) ->
             for id in menu.iter().chain(play.iter()) {
                 if !actions.contains(id) { actions.push(*id); }
             }
+        }
+        for &id in ui_script_fallback(key) {
+            if !actions.contains(&id) { actions.push(id); }
         }
         return actions;
     }
@@ -871,7 +895,16 @@ unsafe fn translate(me: &Relay, e: &Event) {
     let mut held = HELD.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(source) = arrow_dpad_source(key) {
         match e.kind {
-            7 => apply_press_many(&mut held, key, &[(source, false, 1.0)], send),
+            7 => {
+                // In play, Up opens the phone through its actual action.
+                // All other arrows keep their stable D-pad navigation.
+                let phone = if key == 0x26 && !in_menu && !in_wheel {
+                    resolve_active_sources(base, &[joaat("INPUT_PHONE")], false)
+                } else { None };
+                let sources = phone.map(|(_, sources)| sources)
+                    .unwrap_or_else(|| vec![(source, false, 1.0)]);
+                apply_press_many(&mut held, key, &sources, send);
+            }
             11 => apply_release(&mut held, key, send),
             _ => {}
         }
@@ -916,6 +949,7 @@ unsafe fn translate(me: &Relay, e: &Event) {
                     wheel_face_resolution(resolve_active_sources(base, &ids, in_menu), expected)
                 })
             } else { None }
+                .or_else(|| resolve_active_sources(base, interaction_focus_actions(key, map, in_wheel, nav, in_veh), false))
                 .or_else(|| resolve_active_sources(base, &cancel, in_menu || !playing))
                 .or_else(|| resolve_active_sources(base, &actions, in_menu));
             if let Some((id, sources)) = resolved {
@@ -1371,6 +1405,22 @@ F = INPUT_ENTER | INPUT_GAME_MENU_OPTION
         assert_eq!(classify_context(true, false, true, false, false, false), (false, true));
         assert_eq!(classify_context(false, false, false, true, true, false), (false, true));
         assert_eq!(classify_context(false, false, true, false, true, false), (true, false));
+    }
+
+    #[test]
+    fn phone_script_navigation_and_clerk_focus_do_not_override_map() {
+        let map = parse_native_keys("W = INPUT_MOVE_UP_ONLY | INPUT_GAME_MENU_UP
+Space = INPUT_JUMP | INPUT_FRONTEND_ACCEPT
+Backspace = INPUT_RELEASE | INPUT_FRONTEND_CANCEL");
+        for (key, action) in [(0x57, "INPUT_SCRIPT_PAD_UP"), (0x20, "INPUT_SCRIPT_RDOWN"), (0x08, "INPUT_SCRIPT_RRIGHT")] {
+            assert!(context_actions(&map, key, true, false).contains(&joaat(action)));
+            assert!(!context_actions(&map, key, false, false).contains(&joaat(action)));
+        }
+        assert_eq!(interaction_focus_actions(0x7d, false, false, false, false),
+                   &[joaat("INPUT_INTERACT_LOCKON")]);
+        for (map, wheel, nav, veh) in [(true,false,false,false),(false,true,false,false),(false,false,true,false),(false,false,false,true)] {
+            assert!(interaction_focus_actions(0x7d,map,wheel,nav,veh).is_empty());
+        }
     }
 
     #[test]
