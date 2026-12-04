@@ -38,6 +38,18 @@ detail() {
     *) return 1;;
   esac
 }
+# PROFILE=<name>: a console and upscaler in one word, over the settings above.
+#   x  Series X rendering 1280x720, FSR 4 Performance to 2560x1440 (needs ./setup.sh fsr4;
+#      on Series X the title picks its own upscaler unless VICTORY_UPSCALER=7), with the two
+#      switches it was measured with: 47.6 ms mean in the camera sweep (p99 97.6), against
+#      59.3 with its own upscaler at the same size and 69.7 native.
+profile() {
+  case "$1" in
+    '') ;;
+    x) printf '%s\n' CONSOLE=series-x VICTORY_UPSCALER=7 VICTORY_PRELUDE_THREADS=4 VICTORY_TEXTURE_FENCE_REST=128;;
+    *) return 1;;
+  esac
+}
 usage() {
   cat <<'EOF'
 Usage: ./play.sh [-h | --help] [VAR=value ...]
@@ -51,6 +63,7 @@ Options:
   DETAIL=<preset>  the title's detail: stock (the default), high, medium, low
                 or lowest (the presets at the top of play.sh); a VAR=value
                 argument still overrides one switch of it
+  PROFILE=x     Series X, FSR 4 Performance to 2560x1440 (1280x720 render)
 
 Settings:
 EOF
@@ -95,14 +108,17 @@ and makes the pipelines again (a few minutes) before the menus.
 EOF
 }
 preset=${DETAIL:-}
+name=${PROFILE:-}
 for a in "$@"; do
   case "$a" in
     -h|--help) usage; exit 0;;
     DETAIL=*) preset=${a#DETAIL=};;
+    PROFILE=*) name=${a#PROFILE=};;
     *=*) ;;
     *) echo "play.sh: not VAR=value: $a (./play.sh --help)" >&2; exit 2;;
   esac
 done
 detail "$preset" >/dev/null || { echo "play.sh: DETAIL=$preset: stock, high, medium, low or lowest" >&2; exit 2; }
-mapfile -t details < <(detail "$preset")
+profile "$name" >/dev/null || { echo "play.sh: PROFILE=$name: x" >&2; exit 2; }
+mapfile -t details < <(profile "$name"; detail "$preset")
 exec "$root/run.sh" play "${settings[@]%%|*}" "${details[@]}" "$@"
