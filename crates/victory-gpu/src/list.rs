@@ -585,7 +585,6 @@ fn new_list(
     object::hand_out(LIST, boxed(kind, pipeline, false), iid, &LIST_IIDS, out)
 }
 
-/// A list; with `thin` one whose calls are written down (it has no host list).
 /// `VICTORY_BORROW_RECORDING` (see [`boxed`]).
 #[cfg(windows)]
 pub(crate) fn borrow_recording() -> bool {
@@ -593,6 +592,7 @@ pub(crate) fn borrow_recording() -> bool {
     *BORROW.get_or_init(|| crate::switch::on("VICTORY_BORROW_RECORDING"))
 }
 
+/// A list; with `thin` one whose calls are written down (it has no host list).
 fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
     #[cfg(not(windows))]
     let _ = thin;

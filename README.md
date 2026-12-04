@@ -131,6 +131,8 @@ Put them in `run.conf` or on the command line (`./run.sh play KEY=VAL`, `./play.
 | `VICTORY_PARTS_ONE_CALL` | off | `1` (needs enhanced barriers): the parts of a submission joined by `VICTORY_JOIN_PARTS` go to the queue in one call, with a list that waits for everything before it between each two, instead of one call each (after VIctory-xmem pull request #330, Taylor Jones) |
 | `VICTORY_SHADOW_RANGES` | 2 | `2` to `16`: how many ranges taken whole a buffer copy remembers; a buffer read through more views than that has the end pages of the others copied again at each refresh (after VIctory-xmem pull request #368, lucamzanon) |
 | `VICTORY_ASK_AHEAD_SCOPED` | off | `1`: an asking ahead about written pages holds only the pages it asks about instead of all memory, so other threads' askings go on meanwhile (after VIctory-xmem pull request #312, Tommie Hansen) |
+| `VICTORY_LIST_RESETS_MOST` | `256` | a host command list reset that many times is let go and a new one made, instead of pooled for ever with the most command memory it ever held (8 resets while the PC's memory shared with the card is over 80 % of its budget); `0`: never (VIctory-xmem pull request #3, tbarnavon) |
+| `VICTORY_BORROW_RECORDING` | off | `1`: the title's own lists hold a host list only while they record, taking one from the pool at each reset (VIctory-xmem pull request #1, tbarnavon; written against "Kernel memory failure" on Windows) |
 
 The switches of the shared memory are in [docs/unified-memory.md](docs/unified-memory.md#switches).
 
