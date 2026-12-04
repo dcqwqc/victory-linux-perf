@@ -442,13 +442,61 @@ fn in_place_order() -> bool {
     crate::toggled!("VICTORY_PORT_CONSTANTS_ORDER")
 }
 
-/// With [`in_place_order`]: such executions never in a batch (unset or
-/// `VICTORY_PORT_CONSTANTS_ORDER_ALONE=1`: the palms stayed in every frame,
-/// run pop-14). `=0`: in a batch opened after the last shader that may
-/// write buffers; not enough, the palms still came and went (run pop-15).
-fn in_place_alone() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PORT_CONSTANTS_ORDER_ALONE").is_none_or(|v| v != "0"))
+/// With [`in_place_order`]: which such executions are never in a batch
+/// (`VICTORY_PORT_CONSTANTS_ORDER_ALONE`). Unset or `1`: all of them (the
+/// palms stayed in every frame, run pop-14). `0`: none, each in a batch
+/// opened after the last shader that may write buffers; not enough, the
+/// palms still came and went (run pop-15). `dispatch`: the dispatches;
+/// `shadow`: the title's ray-traced shadow and trace dispatches alone
+/// ([`RT_TRACE_SHADERS`]). The last two are VIctory-xmem pull request #445's
+/// (Spel0): there every execution alone cost 30 % of the frame rate, and
+/// those few dispatches were the ones whose records a later pass wrote
+/// before the batch's clamp ran. Not measured here yet.
+fn in_place_alone(kind: u32, hash: Option<&str>) -> bool {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let mode = *MODE.get_or_init(|| alone_mode(std::env::var("VICTORY_PORT_CONSTANTS_ORDER_ALONE").ok().as_deref()));
+    alone_for(mode, kind, hash)
+}
+
+/// [`in_place_alone`]'s setting: 0 none, 1 dispatches, 2 every kind, 3 the
+/// ray-traced shadow and trace dispatches.
+fn alone_mode(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("0") => 0,
+        Some("dispatch") => 1,
+        Some("shadow") => 3,
+        _ => 2,
+    }
+}
+
+/// The shaders of the title's ray-traced shadow and trace passes (1.0.2.1),
+/// by the first 16 hex digits of their hashes.
+const RT_TRACE_SHADERS: [&str; 5] =
+    ["0873f80dd84a3c5c", "e8c962358d862e3f", "afeea48bbb9913ad", "a1b20bc47e3c9597", "17829ac71aab4e8d"];
+
+/// Whether an execution of `kind` (2: a dispatch) by the shader `hash` is
+/// clamped alone under `mode`.
+fn alone_for(mode: u8, kind: u32, hash: Option<&str>) -> bool {
+    let dispatch = kind == 2;
+    mode == 2
+        || mode == 1 && dispatch
+        || mode == 3 && dispatch && hash.is_some_and(|h| RT_TRACE_SHADERS.iter().any(|s| h.starts_with(s)))
+}
+
+#[cfg(test)]
+#[test]
+fn in_place_executions_are_clamped_alone_as_asked() {
+    // Unset: every kind, as before.
+    assert_eq!(alone_mode(None), 2);
+    assert_eq!(alone_mode(Some("1")), 2);
+    assert!(alone_for(2, 0, None) && alone_for(2, 2, None) && alone_for(2, 10, None));
+    assert!(!alone_for(alone_mode(Some("0")), 2, None));
+    let dispatches = alone_mode(Some("dispatch"));
+    assert!(alone_for(dispatches, 2, None) && !alone_for(dispatches, 0, None) && !alone_for(dispatches, 10, None));
+    let shadow = alone_mode(Some(" shadow "));
+    assert!(alone_for(shadow, 2, Some("a1b20bc47e3c9597")));
+    assert!(!alone_for(shadow, 2, Some("0000000000000000")) && !alone_for(shadow, 2, None));
+    assert!(!alone_for(shadow, 10, Some("a1b20bc47e3c9597")));
 }
 
 /// Since the last line: indirect executions with arguments in place, those
@@ -5311,7 +5359,7 @@ impl State {
         // Else a batch that a shader writing buffers was recorded after is
         // not used: a new one is opened here, after it (what
         // `VICTORY_INDIRECT_BATCH=1` does for every batch).
-        let alone = ordered && in_place_alone();
+        let alone = ordered && in_place_alone(kind, p.stages.first().map(|s| s.shader.hash.as_str()));
         if ordered {
             if alone || (batches() != 3 && self.batch.as_ref().is_some_and(|b| b.wrote != 0)) {
                 self.batch = None;

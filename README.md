@@ -180,6 +180,7 @@ Put them in `run.conf` or on the command line (`./run.sh play KEY=VAL`, `./play.
 | `VICTORY_ASK_AHEAD_SCOPED` | off | `1`: an asking ahead about written pages holds only the pages it asks about instead of all memory, so other threads' askings go on meanwhile (after VIctory-xmem pull request #312, Tommie Hansen) |
 | `VICTORY_LIST_RESETS_MOST` | `256` | a host command list reset that many times is let go and a new one made, instead of pooled for ever with the most command memory it ever held (8 resets while the PC's memory shared with the card is over 80 % of its budget); `0`: never (VIctory-xmem pull request #3, tbarnavon) |
 | `VICTORY_BORROW_RECORDING` | off | `1`: the title's own lists hold a host list only while they record, taking one from the pool at each reset (VIctory-xmem pull request #1, tbarnavon; written against "Kernel memory failure" on Windows) |
+| `VICTORY_PORT_CONSTANTS_ORDER_ALONE` | every kind | which indirect executions that read their arguments from title memory are clamped on their own, outside a batch: unset or `1` all of them (some 7,000 a frame; stops palms popping in and out), `dispatch` the dispatches, `shadow` the title's ray-traced shadow dispatches only, `0` none. The last three are faster upstream (VIctory-xmem pull request #445, Spel0) and not measured here |
 
 The switches of the shared memory are in [docs/unified-memory.md](docs/unified-memory.md#switches).
 
