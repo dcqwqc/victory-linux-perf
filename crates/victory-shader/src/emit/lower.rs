@@ -3773,6 +3773,18 @@ impl<'a> Lower<'a> {
     /// With `store`, a page that is not to be written ([`super::shader::MEMORY_READ_ONLY`])
     /// is the null view.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
+        self.memory_view(lo, hi, guard, store, true)
+    }
+
+    /// [`Self::memory`] with the handle's index nonuniform only when `nonuniform`.
+    fn memory_view(
+        &mut self,
+        lo: V,
+        hi: V,
+        guard: Option<V>,
+        store: bool,
+        nonuniform: bool,
+    ) -> (V, V) {
         use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
@@ -3853,7 +3865,7 @@ impl<'a> Lower<'a> {
         // The builder's threads read what others of the dispatch wrote (a
         // refit climbs from children to parents): globally coherent.
         let coherent = if crate::spill::is_spilled(self.x.native) { 0x4000 } else { 0 };
-        let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000 | coherent, 0));
+        let h = self.s.heap_handle(c, slot, false, nonuniform, (11 | 0x1000 | coherent, 0));
         let k64k = k(self, 0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
@@ -4129,11 +4141,17 @@ impl<'a> Lower<'a> {
             l.i32_of(v)
         };
         let (mut lo, mut hi) = (word(self, 0)?, word(self, 1)?);
+        // The handle may be uniform only when the address is proven the same in every lane
+        // (`VICTORY_UNIFORM_GUEST_LOADS=1`).
+        let mut nonuniform = !super::uniform_guest_loads()
+            || !self.s.m.uniform_user_address(lo, self.user_data)
+            || !self.s.m.uniform_user_address(hi, self.user_data);
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             // An offset register counts up from the address.
             let so = self.operand(inst, &soffset)?;
+            nonuniform = nonuniform || !self.s.m.uniform_user_address(so, self.user_data);
             let sum = self.s.m.bin(c, Bin::Add, lo, so);
             let carry = self.s.m.cmp(c, pred::IULT, sum, lo);
             let carry = self.s.m.cast(c, Cast::ZExt, carry, i32t);
@@ -4144,7 +4162,7 @@ impl<'a> Lower<'a> {
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let (h, byte) = self.memory(lo, hi, None, false);
+            let (h, byte) = self.memory_view(lo, hi, None, false, nonuniform);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(

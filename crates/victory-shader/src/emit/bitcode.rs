@@ -437,6 +437,50 @@ impl Module {
         }
     }
 
+    /// Whether `v` is the same in every lane: a constant, an add, subtract, multiply, mask,
+    /// compare or select of such values, or a word of the shader's own user data (`user`, the
+    /// handle `user_data_handle` made). The walk gives up after 32 values, and anything it
+    /// cannot prove counts as nonuniform.
+    pub fn uniform_user_address(&self, v: V, user: Option<V>) -> bool {
+        fn uniform(m: &Module, v: V, user: Option<V>, left: &mut usize) -> bool {
+            if *left == 0 {
+                return false;
+            }
+            *left -= 1;
+            match v {
+                V::Const(i) => matches!(m.consts[i as usize].1, Const::Int(_)),
+                V::Inst(i) => match &m.insts[i as usize].op {
+                    Op::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor, a, b)
+                    | Op::Cmp(_, a, b) => uniform(m, *a, user, left) && uniform(m, *b, user, left),
+                    Op::Cast(Cast::Trunc | Cast::ZExt | Cast::SExt | Cast::Bitcast, v) => {
+                        uniform(m, *v, user, left)
+                    }
+                    Op::Select(c, a, b) => {
+                        uniform(m, *c, user, left)
+                            && uniform(m, *a, user, left)
+                            && uniform(m, *b, user, left)
+                    }
+                    Op::Extract(V::Inst(source), _) => {
+                        let Op::Call(func, args) = &m.insts[*source as usize].op else {
+                            return false;
+                        };
+                        m.funcs[*func as usize].name == "dx.op.cbufferLoadLegacy.i32"
+                            && match args.as_slice() {
+                                [_, handle, V::Const(row)] => {
+                                    user == Some(*handle)
+                                        && matches!(m.consts[*row as usize].1, Const::Int(_))
+                                }
+                                _ => false,
+                            }
+                    }
+                    _ => false,
+                },
+                _ => false,
+            }
+        }
+        uniform(self, v, user, &mut 32)
+    }
+
     pub fn type_of(&self, v: V) -> Ty {
         match v {
             V::Global(i) => self.globals[i as usize].ptr,
@@ -1092,6 +1136,33 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_proven_user_buffer_can_supply_uniform_guest_addresses() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let word = m.int(32);
+        let row_ty = m.named_struct("dx.types.CBufRet.i32", vec![word; 4]);
+        let ty = m.func_ty(row_ty, vec![word; 3]);
+        let load = m.function("dx.op.cbufferLoadLegacy.i32", ty, Some(Attr::ReadOnly), false);
+        let opcode = m.i32(59);
+        let user = m.i32(1);
+        let other = m.i32(2);
+        let undef = m.undef(word);
+        let known = m.call(b, load, vec![opcode, user, other]);
+        let known = m.extract(b, known, 0);
+        let untrusted = m.call(b, load, vec![opcode, other, user]);
+        let untrusted = m.extract(b, untrusted, 0);
+        let sum = m.bin(b, Bin::Add, known, opcode);
+        let mixed = m.bin(b, Bin::Add, known, untrusted);
+        for value in [known, sum, opcode] {
+            assert!(m.uniform_user_address(value, Some(user)));
+        }
+        for value in [untrusted, mixed, undef] {
+            assert!(!m.uniform_user_address(value, Some(user)));
+        }
+        assert!(!m.uniform_user_address(known, None));
+    }
 
     #[test]
     fn vbr_and_blocks() {
