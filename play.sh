@@ -14,6 +14,7 @@ settings=(
   "VICTORY_KBM_PC=1|mouse look: the mouse turns the camera as in a PC game"
   "VICTORY_NATIVE_INPUT=0|run.sh's native keyboard and mouse mode off (mouse look needs it off)"
   "VICTORY_ONE_PAD=1|keyboard, mouse and any pad act as one pad (run.sh: one device each)"
+  "VICTORY_ASK_AHEAD_SCOPED=1|an asking ahead about written pages holds only its own pages"
 )
 # DETAIL=<preset>: the title's detail switches (#211 and the LOD switches), from the
 # measured stacks of pull request #211 (RX 7800 XT, 1080p, outdoor spawn):
