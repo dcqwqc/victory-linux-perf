@@ -909,15 +909,6 @@ pub(crate) fn shown_in_many_views(page: usize) -> bool {
         .is_some_and(|p| p.shown.len() > crate::watch::MANY_VIEWS)
 }
 
-/// Every address the title sees the 64 KiB page at `offset` of `section` at.
-pub fn page_shown_at(section: usize, offset: u64) -> Vec<usize> {
-    views()
-        .pages
-        .get(&(section, offset))
-        .map(|p| p.shown.clone())
-        .unwrap_or_default()
-}
-
 /// The title views that show any of the physical bytes `[offset, offset +
 /// len)` of `section`, as `(address, bytes)` ranges in address order; not
 /// those of a page shown in very many views (`MANY_VIEWS`).

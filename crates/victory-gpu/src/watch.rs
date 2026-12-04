@@ -628,7 +628,7 @@ static AHEAD_BATCH: Mutex<()> = Mutex::new(());
 /// all of memory, so threads asking about other pages go on meanwhile
 /// (VIctory-xmem pull request #312, Tommie Hansen, after MiniVI #324).
 fn scoped_ahead() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_ASK_AHEAD_SCOPED"))
 }
 
