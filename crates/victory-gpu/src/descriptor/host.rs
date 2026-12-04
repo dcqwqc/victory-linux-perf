@@ -3263,19 +3263,33 @@ impl HostHeap {
         if self.made.get(to).unwrap_or(0) != 0 {
             return false;
         }
-        if self.stand_in_remake() {
+        // What the new slot keeps is what its view was made of. It was what
+        // `from` kept at this moment: `from` is released before this is
+        // called and not locked here, so another thread may have made it
+        // anew or put it to rest meanwhile, and the slot then showed a
+        // texture it did not hold, which nothing kept from being let go
+        // under it.
+        let kept = if self.stand_in_remake() {
             // The old view is made anew in this thread's staging descriptor and put in place, as `make_at` does:
             // a copy out of this heap, which is shader-visible, is not one D3D12 allows, and vkd3d-proton's copy
             // for 64-byte descriptors (CopyDescriptorsSimple_embedded_64_16_packed) faults on such a source.
-            if make_twinned(&old, self.at(to), None).is_none() {
+            let Some(kept) = make_twinned(&old, self.at(to), None) else {
+                return false;
+            };
+            self.put(to);
+            kept
+        } else {
+            let kept = self.kept_in(from);
+            unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), self.cpu(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+            // (A copy cannot say what it copied: left if `from` changed.)
+            if self.made.get(from).unwrap_or(0) != shown {
+                self.make_null(to);
                 return false;
             }
-            self.put(to);
-        } else {
-            unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), self.cpu(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
-        }
+            kept
+        };
         self.made.set(to, shown);
-        self.keep(to, self.kept_in(from));
+        self.keep(to, kept);
         true
     }
 
