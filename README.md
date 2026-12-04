@@ -19,7 +19,7 @@ echo 'GAME=/path/to/your/dump' > run.conf   # folder with game_scarlett_master.e
 
 Requirements:
 - An AMD GPU (RDNA 2 or newer) with **Resizable BAR** on. NVIDIA is not supported: the shared memory depends on `patches/mesa.patch`.
-- Proton (Proton - Experimental, GE-Proton or proton-cachyos). System Wine works as a fallback (`USE_SYSTEM_WINE=1`).
+- Proton (Proton - Experimental, GE-Proton or proton-cachyos). System Wine works as a fallback (`USE_SYSTEM_WINE=1`). **The numbers in [Measured](#measured) were taken on a patched Proton, not a stock one:** see [Wine and Proton](#wine-and-proton).
 - 16 GB of VRAM and 32 GB of RAM recommended.
 
 ## Playing
@@ -67,7 +67,7 @@ On a 2560x1440 screen:
 
 ### Measured
 
-Ryzen 7 5800X3D, Radeon RX 6900 XT 16 GB on PCIe 3.0 x16 with Resizable BAR, Mesa 26.3.1 with `patches/mesa.patch`, Proton Experimental with a wineserver that keeps mapped views in a tree.
+Ryzen 7 5800X3D, Radeon RX 6900 XT 16 GB on PCIe 3.0 x16 with Resizable BAR, Mesa 26.3.1 with `patches/mesa.patch`, and a **patched** Proton Experimental 11.0 (20261112) with both Wine patches of [Wine and Proton](#wine-and-proton). A stock Proton or GE-Proton has neither; how much slower it runs is not measured yet.
 
 The camera sweep: the open world from a 70 % save, the camera turning all the time (what comes into view changes every frame, so textures stream throughout), 36 one-second samples, uncapped, the window not in front. Frame times in ms; "long" is how many frames took 100 ms or more. One run each unless a range is given.
 
@@ -192,7 +192,18 @@ How frame times, GPU timings (RGP), GPU memory (RMV) and the kernel's GPU schedu
 - **Ray tracing** (`VICTORY_BVH_BUILDER=1`) is experimental and costly; some ray-tracing shaders hang RADV's compiler and are skipped (`warm-bad.txt`).
 - **Resolution does not buy speed** on PCIe 3.0: see [Measured](#measured).
 
-## Wine
+## Wine and Proton
+
+**Which Proton the measured numbers used.** Proton Experimental 11.0 (build 20261112, Wine 11.0), copied and changed in the two places below. (Its `win32u.so` is also changed, for an experiment this tree does not contain; nothing here calls it.)
+
+| Patch | Where | What it does |
+|---|---|---|
+| `patches/wine-viewtree-proton.patch` | `wineserver` | Mapped views looked up in a red-black tree instead of a list ([Wine bug 60868](https://bugs.winehq.org/show_bug.cgi?id=60868)): CachyOS's wine-cachyos commit `fd66dbca8e`, applied to Valve's Wine `5b557605` (the Wine of that Proton build). The title maps and unmaps hundreds of pages a frame; each is a wineserver call that walked every view. |
+| `patches/wine-writewatch.patch` | `ntdll.so` (unix side) | `NtGetWriteWatch` runs the kernel's `PAGEMAP_SCAN` after it lets go of Wine's `virtual_mutex`, not while holding it, so other threads' memory calls do not wait for the scan. |
+
+- **The easy route: GE-Proton 11-16 or newer** (install it with ProtonUp-Qt, or unpack `GE-Proton11-16-x86_64.tar.gz` from its releases into `~/.steam/steam/compatibilitytools.d`; then `PROTON=~/.steam/steam/compatibilitytools.d/GE-Proton11-16-x86_64`). It carries the same view tree in its own build (`patches/wine-hotfixes/em-fixups/0078-server-store-process-views-in-an-rb-tree.patch`). What it lacks is only `patches/wine-writewatch.patch`. Stock Proton Experimental and older GE-Proton have neither.
+- `./setup.sh` builds `patches/wine.patch` (another implementation of the same view tree, written for upstream Wine) into a `wineserver` **for system Wine only** (`USE_SYSTEM_WINE=1`). Neither Proton patch is applied by any script here. For a Proton you change yourself: copy its folder in `compatibilitytools.d`, build `wineserver` and `ntdll.so` from the same Wine source the Proton release was built from with `patches/wine-viewtree-proton.patch` and `patches/wine-writewatch.patch` applied, and replace them in `files/bin` and `files/lib/wine/x86_64-unix` of the copy. Point `PROTON` at the copy.
+- **How much the two patches are worth alone is not measured**: they were measured together with other changes. An A/B against stock GE-Proton is planned.
 
 A crash in `ntdll.dll` (`RtlWakeAddressSingle`, a read near null) or a freeze
 at a random moment, minutes or hours in, is Wine's wait-on-address wake race,
@@ -203,7 +214,9 @@ the Wine or Proton you run on has it; if it does, use one that has that commit.
 
 - `patches/mesa.patch`: Mesa 26.3.1 RADV: title memory mapped at the title's addresses and mirrored for the card (alias map, mirror arena, `HIDDEN`/`REVEAL` for lazy mapping), lazy L2 writeback.
 - `patches/vkd3d.patch`: vkd3d-proton: the shader-visible descriptor heap's size without the Resizable-BAR gate.
-- `patches/wine.patch`: wineserver mapped-view lookup in a red-black tree (Wine bug 60868), for system Wine only.
+- `patches/wine.patch`: wineserver mapped-view lookup in a red-black tree (Wine bug 60868), for upstream Wine; built by `./setup.sh` for system Wine only.
+- `patches/wine-viewtree-proton.patch`: the view tree as built into the measured Proton (CachyOS wine-cachyos `fd66dbca8e` on Valve's Wine `5b557605`). Not built by any script.
+- `patches/wine-writewatch.patch`: ntdll `NtGetWriteWatch` scans outside `virtual_mutex` (the same idea is in Some1sm's clankerVI). Not built by any script; see [Wine and Proton](#wine-and-proton).
 
 Edit under `deps/<name>`, rebuild with `./setup.sh <name>`, save with `tools/patch.sh <name>`.
 
