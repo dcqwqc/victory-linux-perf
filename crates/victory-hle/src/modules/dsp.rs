@@ -21,10 +21,13 @@
 //! channel after the other. A command's two scales are a ramp over the
 //! block's frames applied to every channel; stereo blocks are interleaved
 //! unless the stream was activated deinterleaved (option 2).
-//! `VICTORY_DSP_CONVOLUTION`: `auto`, the default (blocks, else a guess,
-//! else dry); `samples` to convolve any response as plain samples; `dry` to
-//! pass blocks through unconvolved; `0` for silence, as before the DSP was
-//! emulated. Responses are cut at `VICTORY_DSP_IR_S`
+//! `VICTORY_DSP_CONVOLUTION`: `shape`, the default (upstream's rule: a
+//! response with at least 98 % of its energy in its first three blocks, a
+//! speaker filter, passes its input through five times louder, clamped;
+//! every other one, a room's reverb, is silence); `auto` to convolve (blocks,
+//! else a guess, else dry); `samples` to convolve any response as plain
+//! samples; `dry` to pass blocks through unconvolved; `0` for silence, as
+//! before the DSP was emulated. Responses are cut at `VICTORY_DSP_IR_S`
 //! seconds (6), since a block is convolved on the title's mixer thread (a
 //! 6 s stereo response takes about 0.6 ms per 1024-frame block, 21 ms of
 //! sound, in a release build).
@@ -52,6 +55,8 @@ use crate::{HleModule, hle_export};
 /// What convolution streams do (`VICTORY_DSP_CONVOLUTION`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
+    /// Pass speaker filters through louder, silence the rest (upstream).
+    Shape,
     /// Convolve responses whose layout is recognised; others pass dry.
     Auto,
     /// Convolve every response as samples.
@@ -63,16 +68,17 @@ enum Mode {
 
 fn parse_mode(value: Option<&str>) -> Mode {
     match value.map(str::trim) {
-        None | Some("" | "auto" | "1") => Mode::Auto,
+        None | Some("" | "shape") => Mode::Shape,
+        Some("auto" | "1") => Mode::Auto,
         Some("samples" | "time") => Mode::Samples,
         Some("dry") => Mode::Dry,
         Some("0" | "silent") => Mode::Silent,
         Some(other) => {
             tracing::warn!(
                 value = other,
-                "VICTORY_DSP_CONVOLUTION: expected auto, samples, dry or 0"
+                "VICTORY_DSP_CONVOLUTION: expected shape, auto, samples, dry or 0"
             );
-            Mode::Auto
+            Mode::Shape
         }
     }
 }
@@ -111,6 +117,43 @@ const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 const CONVOLUTION: u32 = 1;
 /// Option bits that need a stereo stream, and one convolution refuses.
 const STEREO_OPTIONS: u32 = 2 | 8;
+/// [`Mode::Shape`]: what a passing response's input is multiplied by.
+const PASS_GAIN: f32 = 5.0;
+/// [`Mode::Shape`]: share of a response's energy in its first
+/// [`EARLY_BLOCKS`] blocks at or above which it passes ([`early_share`]).
+const PASS_EARLY_SHARE: f32 = 0.98;
+/// Blocks of the coprocessor's layout: 2048 floats each (one 1024-frame
+/// partition); 3 of them are about 64 ms.
+const BLOCK_FLOATS: usize = 2048;
+const EARLY_BLOCKS: usize = 3;
+/// First word of the trailing block that is not a partition.
+const FOOTER_MAGIC: u32 = 0xFFFF_ACE1;
+/// The most floats per channel of a response that are read: the size comes
+/// from the title's description; its largest has 243712 (119 blocks).
+const MAX_IR_FLOATS: u32 = 0x8_0000;
+
+/// The share of a response's energy in its first [`EARLY_BLOCKS`] blocks,
+/// the trailing footer block left out. Each block holds the spectrum of one
+/// partition, so its energy is that partition's (Parseval), whatever the
+/// bin order. `None` when there is nothing to measure or it is not finite.
+/// Of the title's 227 responses, 41 (the speaker filters) have at least 98 %
+/// there and the rest under 95 %. (Upstream's rule, VIctory-xmem pull
+/// request #457, niiniiniintje, after b69806a39, lobomfz.)
+fn early_share(response: &[f32]) -> Option<f32> {
+    let mut blocks = response.len() / BLOCK_FLOATS;
+    if blocks > 0 && response[(blocks - 1) * BLOCK_FLOATS].to_bits() == FOOTER_MAGIC {
+        blocks -= 1;
+    }
+    let energy = |b: usize| -> f64 {
+        response[b * BLOCK_FLOATS..(b + 1) * BLOCK_FLOATS]
+            .iter()
+            .map(|&v| f64::from(v) * f64::from(v))
+            .sum()
+    };
+    let total: f64 = (0..blocks).map(energy).sum();
+    let early: f64 = (0..blocks.min(EARLY_BLOCKS)).map(energy).sum();
+    (total.is_finite() && total > 0.0).then(|| (early / total) as f32)
+}
 /// Stereo blocks are one channel after the other (else interleaved).
 const DEINTERLEAVED: u32 = 2;
 /// The response has two channels (the title's `FUN_14003b770` sets it for
@@ -158,6 +201,8 @@ pub struct Stream {
 enum Work {
     Silence,
     Dry,
+    /// The input five times louder, clamped ([`Mode::Shape`]).
+    Pass,
     Convolve(Box<Convolver>),
 }
 
@@ -204,11 +249,12 @@ fn convolution_work(desc: &StreamDesc, id: u32) -> Work {
         desc.ir,
     );
     let ir_channels = if options & STEREO_RESPONSE != 0 { 2 } else { 1 };
-    let ir: &[f32] = if ir.is_null() || ir_floats == 0 {
+    let ir: &[f32] = if ir.is_null() || ir_floats == 0 || ir_floats > MAX_IR_FLOATS {
         &[]
     } else {
         // SAFETY: the title's response: `ir_floats` floats per channel, a
-        // stereo response's channels one after the other.
+        // stereo response's channels one after the other; the size is
+        // bounded by [`MAX_IR_FLOATS`].
         unsafe { std::slice::from_raw_parts(ir, ir_floats as usize * ir_channels) }
     };
     let p = frames as usize;
@@ -220,11 +266,14 @@ fn convolution_work(desc: &StreamDesc, id: u32) -> Work {
             Some(Layout::Samples { planar }) => Layout::Samples { planar },
             _ => Layout::Samples { planar: false },
         }),
-        Mode::Dry | Mode::Silent => None,
+        Mode::Shape | Mode::Dry | Mode::Silent => None,
     };
     let max_taps = (max_ir_seconds() * RATE) as usize;
+    let share = early_share(&ir[..ir.len().min(ir_floats as usize)]);
     let work = match (mode, layout) {
         (Mode::Silent, _) => Work::Silence,
+        (Mode::Shape, _) if share.is_some_and(|s| s >= PASS_EARLY_SHARE) => Work::Pass,
+        (Mode::Shape, _) => Work::Silence,
         (_, Some(layout)) if !ir.is_empty() => Work::Convolve(Box::new(Convolver::new(
             ir,
             ir_channels,
@@ -240,6 +289,7 @@ fn convolution_work(desc: &StreamDesc, id: u32) -> Work {
     let (what, partitions) = match &work {
         Work::Silence => ("silence", 0),
         Work::Dry => ("dry", 0),
+        Work::Pass => ("passed", 0),
         Work::Convolve(c) => ("convolved", c.partitions()),
     };
     let head: Vec<f32> = ir.iter().take(6).copied().collect();
@@ -480,6 +530,11 @@ pub extern "system" fn XDspSubmitCommand(
                     *o = v * ramp.at(i % frames, frames);
                 }
             }
+            (Work::Pass, Some(input)) => {
+                for (o, v) in block.iter_mut().zip(input) {
+                    *o = (v * PASS_GAIN).clamp(-1.0, 1.0);
+                }
+            }
             _ => {}
         }
         if interleaved {
@@ -526,8 +581,38 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
 
+    /// A speaker filter (its energy in the first blocks) passes; a reverb
+    /// (its energy spread over many blocks) does not; the footer block is
+    /// not counted, nor is a response shorter than one block.
+    #[test]
+    fn speaker_filters_pass_and_reverbs_do_not() {
+        let response = |energy: &[f32], footer: bool| {
+            let mut r: Vec<f32> = energy.iter().flat_map(|&e| std::iter::repeat_n(e, BLOCK_FLOATS)).collect();
+            if footer {
+                let mut block = vec![1000.0f32; BLOCK_FLOATS];
+                block[0] = f32::from_bits(FOOTER_MAGIC);
+                r.extend(block);
+            }
+            r
+        };
+        let passes = |r: &[f32]| early_share(r).is_some_and(|s| s >= PASS_EARLY_SHARE);
+        assert!(passes(&response(&[1.0, 0.1, 0.01, 0.001, 0.001], true)));
+        assert!(!passes(&response(&[1.0; 20], true)));
+        assert!(!passes(&response(&[0.5, 0.5, 0.5, 0.5], false)));
+        assert_eq!(early_share(&[1.0; BLOCK_FLOATS - 1]), None);
+    }
+
+    /// The tests that check convolved output run in `auto` mode (the
+    /// default is `shape`). The mode is read once per process.
+    fn convolving() {
+        // SAFETY: every test that reads the mode sets this same value first.
+        unsafe { std::env::set_var("VICTORY_DSP_CONVOLUTION", "auto") };
+        assert_eq!(mode(), Mode::Auto);
+    }
+
     #[test]
     fn convolution_stream_as_the_title_drives_it() {
+        convolving();
         let mut base = vec![0u8; 0x10_0000];
         let mut dsp = std::ptr::null_mut();
         assert_eq!(
@@ -650,6 +735,7 @@ mod tests {
     /// a fade over the block.
     #[test]
     fn interleaved_stereo_with_a_stereo_response_and_a_ramp() {
+        convolving();
         let mut base = vec![0u8; 0x10_0000];
         let mut dsp = std::ptr::null_mut();
         assert_eq!(
