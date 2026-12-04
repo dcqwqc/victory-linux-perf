@@ -3789,20 +3789,11 @@ impl<'a> Lower<'a> {
     /// With `store`, a page that is not to be written ([`super::shader::MEMORY_READ_ONLY`])
     /// is the null view.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
-        self.memory_view(lo, hi, guard, store, true, 1)
+        self.memory_view(lo, hi, guard, store, true)
     }
 
-    /// [`Self::memory`] with the handle's index nonuniform only when `nonuniform`, and with
-    /// `notes` fault notes (a cluster of loads notes each of them).
-    fn memory_view(
-        &mut self,
-        lo: V,
-        hi: V,
-        guard: Option<V>,
-        store: bool,
-        nonuniform: bool,
-        notes: usize,
-    ) -> (V, V) {
+    /// [`Self::memory`] with the handle's index nonuniform only when `nonuniform`.
+    fn memory_view(&mut self, lo: V, hi: V, guard: Option<V>, store: bool, nonuniform: bool) -> (V, V) {
         use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
@@ -3861,17 +3852,14 @@ impl<'a> Lower<'a> {
         let place = self.s.m.bin(c, Bin::Shl, place, k2);
         let void = self.s.t.void;
         let mask = self.s.m.i8(1);
-        // One fault note per load that the call stands for: a cluster is several loads.
-        for _ in 0..notes {
-            self.s.op(
-                c,
-                "rawBufferStore.i32",
-                Attr::NoUnwind,
-                void,
-                140,
-                &[faults, place, iu, page, iu, iu, iu, mask, align],
-            );
-        }
+        self.s.op(
+            c,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[faults, place, iu, page, iu, iu, iu, mask, align],
+        );
         self.end_guarded(noting, &[]);
         let c = self.cur;
         self.page_there = Some(self.s.m.cmp(c, pred::NE, copy, zero));
@@ -4039,19 +4027,22 @@ impl<'a> Lower<'a> {
             return 0;
         }
 
-        // Every refusal is above this point. Below, only lowered values and a guard that is
-        // constant or already lowered in this block are used.
+        // Every refusal is above this point but the guard's, which emits at most a value no
+        // one uses. Below, only lowered values and a guard that is constant or already
+        // lowered in this block are used.
         self.local_ok = false;
         self.mask_ok = self.mask_data == MaskData::Console;
+        let Ok(guard) = self.memory_guard(b, i) else {
+            return 0;
+        };
         for value in base {
             if self.phi_at.contains_key(&value) {
                 self.read_phis.insert(value);
             }
         }
-        let guard = self.memory_guard(b, i).expect("a proven cluster guard");
         self.root_copy = None;
         let (lo, hi) = self.address_plus(lo, hi, offset);
-        let (handle, start) = self.memory_view(lo, hi, guard, false, true, count);
+        let (handle, start) = self.memory_view(lo, hi, guard, false, true);
         let c = self.cur;
         let (undef, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let res = self.s.t.res_ret;
@@ -4338,7 +4329,7 @@ impl<'a> Lower<'a> {
         };
         let shared_view = if shared {
             let (lo, hi) = self.address_plus(lo, hi, offset);
-            Some(self.memory_view(lo, hi, None, false, nonuniform, usize::from(count.div_ceil(4))))
+            Some(self.memory_view(lo, hi, None, false, nonuniform))
         } else {
             None
         };
@@ -4353,7 +4344,7 @@ impl<'a> Lower<'a> {
                 }
                 None => {
                     let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-                    self.memory_view(lo, hi, None, false, nonuniform, 1)
+                    self.memory_view(lo, hi, None, false, nonuniform)
                 }
             };
             let c = self.cur;
