@@ -619,6 +619,66 @@ impl Drop for Asking {
     }
 }
 
+/// With [`scoped_ahead`], standalone ahead askings ([`ask_ahead`]) still
+/// publish one after another; a whole-submission asking holds everything.
+static AHEAD_BATCH: Mutex<()> = Mutex::new(());
+
+/// `VICTORY_ASK_AHEAD_SCOPED=1` (off by default): a standalone ahead asking
+/// holds the pages of its runs, the gaps it bridges included, instead of
+/// all of memory, so threads asking about other pages go on meanwhile
+/// (VIctory-xmem pull request #312, Tommie Hansen, after MiniVI #324).
+fn scoped_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ASK_AHEAD_SCOPED"))
+}
+
+/// Whether `[first, last)` meets any of `ranges` (sorted, apart).
+fn meets_any(ranges: &[(usize, usize)], first: usize, last: usize) -> bool {
+    ranges.get(ranges.partition_point(|&(_, end)| end <= first)).is_some_and(|&(start, _)| start < last)
+}
+
+/// Page ranges (sorted, apart) held in [`ASKING`] together until dropped.
+struct AskingMany(Vec<(usize, usize)>);
+
+impl AskingMany {
+    fn hold(mut ranges: Vec<(usize, usize)>) -> AskingMany {
+        ranges.sort_unstable();
+        let mut union: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for (first, last) in ranges {
+            match union.last_mut() {
+                Some((_, end)) if first <= *end => *end = (*end).max(last),
+                _ => union.push((first, last)),
+            }
+        }
+        let meets = |held: &[(usize, usize)]| held.iter().any(|&(a, b)| meets_any(&union, a, b));
+        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        if meets(&held) {
+            held = waited(0, || {
+                let mut held = held;
+                while meets(&held) {
+                    held = ASKING.1.wait(held).unwrap_or_else(|e| e.into_inner());
+                }
+                held
+            });
+        }
+        held.extend_from_slice(&union);
+        AskingMany(union)
+    }
+}
+
+impl Drop for AskingMany {
+    fn drop(&mut self) {
+        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        for range in &self.0 {
+            if let Some(i) = held.iter().position(|r| r == range) {
+                held.swap_remove(i);
+            }
+        }
+        drop(held);
+        ASKING.1.notify_all();
+    }
+}
+
 thread_local! {
     /// Room for the kernel's answer.
     static FOUND: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -782,8 +842,6 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     if journal().kept {
         return;
     }
-    let _all = (!held).then(Asking::hold_all);
-    let (mut asked, mut written) = (Vec::new(), Vec::new());
     let mut runs = Vec::new();
     let mut i = 0;
     while i < pieces.len() {
@@ -797,12 +855,21 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
             last = last.max(pieces[k].1);
             k += 1;
         }
-        runs.push(i..k);
+        runs.push((i..k, (first, last)));
         i = k;
     }
+    let scoped = !held && scoped_ahead();
+    let _batch = scoped.then(|| AHEAD_BATCH.lock().unwrap_or_else(|e| e.into_inner()));
+    let _some = scoped.then(|| AskingMany::hold(runs.iter().map(|r| r.1).collect()));
+    let _all = (!held && !scoped).then(Asking::hold_all);
+    // A whole submission's asking may have stood up while this one waited.
+    if scoped && journal().kept {
+        return;
+    }
+    let (mut asked, mut written) = (Vec::new(), Vec::new());
     for (a, w) in spread_each(runs.len(), |r| {
         let (mut a, mut w) = (Vec::new(), Vec::new());
-        ask_run(&pieces[runs[r].clone()], &mut a, &mut w);
+        ask_run(&pieces[runs[r].0.clone()], &mut a, &mut w);
         (a, w)
     }) {
         asked.extend(a);
@@ -4232,6 +4299,28 @@ mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    /// Scoped askings hold only their pages: one about other pages, the
+    /// gap between two runs excluded, goes on; one about the same waits.
+    #[test]
+    fn scoped_askings_hold_only_their_pages() {
+        const AT: usize = usize::MAX / 2;
+        let held = AskingMany::hold(vec![(AT + 40, AT + 50), (AT + 10, AT + 20), (AT + 15, AT + 22)]);
+        assert_eq!(held.0, [(AT + 10, AT + 22), (AT + 40, AT + 50)]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = std::thread::spawn(move || {
+            drop(AskingMany::hold(vec![(AT + 25, AT + 30)]));
+            tx.send("apart").unwrap();
+            drop(AskingMany::hold(vec![(AT + 45, AT + 46)]));
+            tx.send("same").unwrap();
+        });
+        let wait = std::time::Duration::from_secs(5);
+        assert_eq!(rx.recv_timeout(wait), Ok("apart"));
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(200)).is_err());
+        drop(held);
+        assert_eq!(rx.recv_timeout(wait), Ok("same"));
+        other.join().unwrap();
+    }
 
     #[test]
     fn written_pages_are_reported_to_every_asker() {
