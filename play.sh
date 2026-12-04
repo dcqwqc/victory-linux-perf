@@ -14,6 +14,7 @@ settings=(
   "VICTORY_KBM_PC=1|mouse look: the mouse turns the camera as in a PC game"
   "VICTORY_NATIVE_INPUT=0|run.sh's native keyboard and mouse mode off (mouse look needs it off)"
   "VICTORY_ONE_PAD=1|keyboard, mouse and any pad act as one pad (run.sh: one device each)"
+  "VICTORY_ASK_AHEAD_SCOPED=1|an asking ahead about written pages holds only its own pages"
 )
 # DETAIL=<preset>: the title's detail switches (#211 and the LOD switches), from the
 # measured stacks of pull request #211 (RX 7800 XT, 1080p, outdoor spawn):
@@ -37,6 +38,18 @@ detail() {
     *) return 1;;
   esac
 }
+# PROFILE=<name>: a console and upscaler in one word, over the settings above.
+#   x  Series X rendering 1280x720, FSR 4 Performance to 2560x1440 (needs ./setup.sh fsr4;
+#      on Series X the title picks its own upscaler unless VICTORY_UPSCALER=7), with the two
+#      switches it was measured with: 47.6 ms mean in the camera sweep (p99 97.6), against
+#      59.3 with its own upscaler at the same size and 69.7 native.
+profile() {
+  case "$1" in
+    '') ;;
+    x) printf '%s\n' CONSOLE=series-x VICTORY_UPSCALER=7 VICTORY_PRELUDE_THREADS=4 VICTORY_TEXTURE_FENCE_REST=128;;
+    *) return 1;;
+  esac
+}
 usage() {
   cat <<'EOF'
 Usage: ./play.sh [-h | --help] [VAR=value ...]
@@ -50,6 +63,7 @@ Options:
   DETAIL=<preset>  the title's detail: stock (the default), high, medium, low
                 or lowest (the presets at the top of play.sh); a VAR=value
                 argument still overrides one switch of it
+  PROFILE=x     Series X, FSR 4 Performance to 2560x1440 (1280x720 render)
 
 Settings:
 EOF
@@ -74,11 +88,12 @@ Playing on a 2560x1440 screen:
       the same as Series S at 1080p scaled by the window, sharper.
   ./play.sh VICTORY_OUTPUT=1920x1080 VICTORY_FFX_SCALE= VICTORY_LEGACY_UI=0
       Series S at 1080p (render 1280x720), scaled to the screen by the window.
+  ./play.sh PROFILE=x
+      Series X rendering 1280x720, FSR 4 Performance to 2560x1440: about
+      48 ms in the same sweep.
   ./play.sh CONSOLE=series-x VICTORY_FFX_SCALE=
       Series X rendering 1706x960, its own upscaler to 1440p: about 60 ms
-      median in the same sweep, the most detail (VICTORY_RENDER_SCALE=1.0:
-      native 1440p, hardly slower; the frame waits on the title's processor
-      work and on memory, not on pixels).
+      (VICTORY_RENDER_SCALE=1.0: native 1440p, about 70 ms).
   Series S renders at most 1280x720 at 2560x1440: larger renders run a title
   memory pool sized for Series S out at load.
 
@@ -94,14 +109,17 @@ and makes the pipelines again (a few minutes) before the menus.
 EOF
 }
 preset=${DETAIL:-}
+name=${PROFILE:-}
 for a in "$@"; do
   case "$a" in
     -h|--help) usage; exit 0;;
     DETAIL=*) preset=${a#DETAIL=};;
+    PROFILE=*) name=${a#PROFILE=};;
     *=*) ;;
     *) echo "play.sh: not VAR=value: $a (./play.sh --help)" >&2; exit 2;;
   esac
 done
 detail "$preset" >/dev/null || { echo "play.sh: DETAIL=$preset: stock, high, medium, low or lowest" >&2; exit 2; }
-mapfile -t details < <(detail "$preset")
+profile "$name" >/dev/null || { echo "play.sh: PROFILE=$name: x" >&2; exit 2; }
+mapfile -t details < <(profile "$name"; detail "$preset")
 exec "$root/run.sh" play "${settings[@]%%|*}" "${details[@]}" "$@"

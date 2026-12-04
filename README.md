@@ -19,34 +19,79 @@ echo 'GAME=/path/to/your/dump' > run.conf   # folder with game_scarlett_master.e
 
 Requirements:
 - An AMD GPU (RDNA 2 or newer) with **Resizable BAR** on. NVIDIA is not supported: the shared memory depends on `patches/mesa.patch`.
-- Proton (Proton - Experimental, GE-Proton or proton-cachyos). System Wine works as a fallback (`USE_SYSTEM_WINE=1`).
+- Proton (Proton - Experimental, GE-Proton or proton-cachyos). System Wine works as a fallback (`USE_SYSTEM_WINE=1`). **The numbers in [Measured](#measured) were taken on a patched Proton, not a stock one:** see [Wine and Proton](#wine-and-proton).
 - 16 GB of VRAM and 32 GB of RAM recommended.
 
 ## Playing
 
 `./play.sh` is `./run.sh play` with the settings measured best: the Series S profile rendering 1280x720, the PC's FidelityFX upscaler (FSR 4.1 after `./setup.sh fsr4`, RDNA 2 and newer) to 2560x1440, write-combined title memory in VRAM, a borderless window and mouse look, uncapped. `./play.sh --help` lists each setting with its reason. Any `VAR=value` argument overrides one; plain `./run.sh play` uses the runtime's own defaults.
 
-On a 2560x1440 screen there are three working choices (median frame time while the camera turns through the open world):
+What `./play.sh` sets:
 
-| Command | Picture | Frame time |
-|---|---|---|
-| `./play.sh` | Series S, 1280x720 upscaled by FSR 4 to 1440p | ~47 ms |
-| `./play.sh VICTORY_OUTPUT=1920x1080 VICTORY_FFX_SCALE= VICTORY_LEGACY_UI=0` | Series S, 1080p output scaled to the screen | about the same |
-| `./play.sh CONSOLE=series-x VICTORY_FFX_SCALE=` | Series X, 1706x960 upscaled by its own upscaler to 1440p | ~60 ms |
+| Setting | Why |
+|---|---|
+| `CONSOLE=series-s` | the Series S profile: the fastest |
+| `VICTORY_OUTPUT=2560x1440`, `VICTORY_FFX_SCALE=0.5` | render 1280x720 (what Series S's memory pools hold), output 1440p |
+| `VICTORY_FIDELITYFX_HOST=1` | the PC's FidelityFX upscaler serves the title's: FSR 4.1 after `./setup.sh fsr4` |
+| `VICTORY_LEGACY_UI=1` | menus laid out on the 4K stage and scaled to the output |
+| `VICTORY_UNIFIED_VRAM_MB=10240`, `VICTORY_PHYSICAL_TO_CARD=1` | title memory in VRAM (sized for a 16 GB card) |
+| `VICTORY_EARLY_ALL=1` | pipelines prepared when the title creates them: fewer hitches |
+| `VICTORY_ASK_AHEAD_SCOPED=1` | an asking ahead about written pages holds only its own pages |
+| `VICTORY_WINDOW=borderless`, `VICTORY_KBM_PC=1`, `VICTORY_NATIVE_INPUT=0`, `VICTORY_ONE_PAD=1` | window and mouse look |
+
+Two words choose a whole set:
+
+| Argument | What it does |
+|---|---|
+| `PROFILE=x` | Series X rendering 1280x720, FSR 4 Performance to 2560x1440: `CONSOLE=series-x VICTORY_UPSCALER=7 VICTORY_PRELUDE_THREADS=4 VICTORY_TEXTURE_FENCE_REST=128`. On Series X the title picks its own upscaler unless `VICTORY_UPSCALER=7`, so `CONSOLE=series-x` alone never gets FSR |
+| `DETAIL=high`, `medium`, `low`, `lowest` | the title's detail switches (level of detail, small-object culling, shadows), from the stacks measured in VIctory-xmem pull request #211 |
+
+Switches that are faster in the camera sweep below and are not yet in `./play.sh` (not played with for long): add them to the command or to `run.conf`.
+
+| Switch | Effect |
+|---|---|
+| `VICTORY_PRELUDE_THREADS=4` | a submission's texture uploads are recorded by four threads |
+| `VICTORY_TILE_HEAP_S=1` | Series S asks for the Series X streaming heap (2.2 GiB more RAM) |
+| `VICTORY_TEXTURE_FENCE_REST=128` | a texture's piece is used again when the card is through with it, not five seconds later |
+
+On a 2560x1440 screen:
+
+| Command | Picture |
+|---|---|
+| `./play.sh` | Series S, 1280x720 upscaled by FSR 4 to 1440p |
+| `./play.sh VICTORY_OUTPUT=1920x1080 VICTORY_FFX_SCALE= VICTORY_LEGACY_UI=0` | Series S, 1080p output scaled to the screen |
+| `./play.sh PROFILE=x` | Series X, 1280x720 upscaled by FSR 4 Performance to 1440p |
+| `./play.sh CONSOLE=series-x VICTORY_FFX_SCALE=` | Series X, 1706x960 upscaled by its own upscaler to 1440p |
+| `./play.sh CONSOLE=series-x VICTORY_FFX_SCALE= VICTORY_RENDER_SCALE=1.0` | Series X, 2560x1440 native |
+| `./play.sh CONSOLE=series-x VICTORY_FSR_4K=performance` | Series X, 1920x1080 upscaled by FSR 4 Performance to 3840x2160 |
 
 ### Measured
 
-Ryzen 7 5800X3D, Radeon RX 6900 XT 16 GB on PCIe 3.0 x16 with Resizable BAR, Mesa 26.3.1 with `patches/mesa.patch`, Proton Experimental with a wineserver that keeps mapped views in a tree; open world from a 70 % save, median over 5-second samples:
+Ryzen 7 5800X3D, Radeon RX 6900 XT 16 GB on PCIe 3.0 x16 with Resizable BAR, Mesa 26.3.1 with `patches/mesa.patch`, and a **patched** Proton Experimental 11.0 (20261112) with both Wine patches of [Wine and Proton](#wine-and-proton). GE-Proton 11-16, which has the view tree but not the write-watch patch, measured the same (see there).
+
+The camera sweep: the open world from a 70 % save, the camera turning all the time (what comes into view changes every frame, so textures stream throughout), 36 one-second samples, uncapped, the window not in front. Frame times in ms; "long" is how many frames took 100 ms or more. One run each unless a range is given.
+
+| Setup | Mean | Median | 99th | Long |
+|---|---|---|---|---|
+| Series S, 1280x720 to 1080p with FSR 4.1.1 | 45.6–47.2 | | ~97 | 43–54 |
+| the same with `VICTORY_PRELUDE_THREADS=4 VICTORY_TILE_HEAP_S=1 VICTORY_TEXTURE_FENCE_REST=128` (four runs) | 40.1–41.0 | 40.3–41.3 | 80–84 | 13–24 |
+| Series X, `PROFILE=x`: 1280x720 to 1440p with FSR 4.1.1 Performance | 47.6 | 48.2 | 97.6 | 39 |
+| Series X, 1280x720 to 1440p with the title's own upscaler | 59.3 | 55.0 | 126.5 | 120 |
+| Series X, 2560x1440 native | 69.7 | 68.6 | 152.2 | 312 |
+| Series X, 2560x1440 native, `DETAIL=high` | 61.1 | 65.4 | 134.8 | 164 |
+| Series X, 1920x1080 to 3840x2160 with FSR 4.1.1 Performance | 59.3 | 59.8 | 127.4 | 158 |
+
+The Series X rows ran with `VICTORY_PRELUDE_THREADS=4 VICTORY_TEXTURE_FENCE_REST=128 VICTORY_ASK_AHEAD_SCOPED=1`. No run had a GPU fault.
+
+Earlier builds, by MangoHud or the log's 5-second medians:
 
 | Setup | Median | Notes |
 |---|---|---|
 | Series S, the earlier `./play.sh` settings (1080p output, 30 fps cap) | 33.5 ms | 34.0 ms before lazy mapping; standing, not turning |
 | Series S, 1280x720 to 1440p with FSR 4.1.1 | 45.8–48.0 ms p50 | camera turning, MangoHud, three runs |
 | Series X, 1706x960 to 1440p | 59.0–61.1 ms p50 | camera turning, MangoHud, two runs |
-| Series X, 2560x1440 native | 50.6 ms | p90 57.7 ms |
-| Series X, 2560x1440 upscaled vs native | 55.1 vs 55.3 ms | an earlier build; card time does not follow the pixel count |
 
-On this card the frame waits on the title's processor work and on memory traffic over PCIe, not on pixels: the console profile matters more than the resolution, and freeing VRAM for the game gains nothing (with the desktop's apps closed the same 1.65 GB of title memory sat in VRAM and the frames were no faster).
+On Series S the frame waits on the title's processor work and on memory traffic over PCIe more than on pixels. On Series X the pixels count: native 1440p is 22 ms a frame slower than a 1280x720 render upscaled by FSR 4, and the title's own upscaler costs 12 ms more than FSR 4 at the same render size.
 
 ## Controls
 
@@ -89,6 +134,8 @@ Put them in `run.conf` or on the command line (`./run.sh play KEY=VAL`, `./play.
 | `VICTORY_WARM_SYNC` | off | `1`: each prepared pipeline's file is synced to the disk as it is written, as before (slower; a file a power cut leaves short is made again either way) |
 | `VICTORY_NAN_GUARD` | off | `1`: clamp NaN and infinite pixel colours (re-run `./run.sh shaders`) |
 | `VICTORY_EARLY_DEPTH` | off | `1`: early depth test on eligible pixel shaders (re-run `./run.sh shaders`) |
+| `VICTORY_UNIFORM_GUEST_LOADS` | off | `1`: scalar loads from title memory take a uniform descriptor where their address is the same in every lane (re-run `./run.sh shaders`) |
+| `VICTORY_CLUSTER_GUEST_LOADS` | off | `1`: up to eight consecutive vector loads from title memory that the shader proves lie in one 64 KiB page share one directory lookup (re-run `./run.sh shaders`) |
 | `VICTORY_SMART_BARRIERS` | off | `1`: a wait for work that only read before flushes no cache (write after read); about 20 % fewer frames of 100 ms or more in the camera sweep, still being play-tested |
 | `VICTORY_MESH_ONE_DIM` | on | `0`: indirect mesh records multiplied by their y and z counts as before (sand and some terrain then render black) |
 | `VICTORY_TEXTURE_ROOM_PERCENT` | `86` | texture admission ceiling, % of the VRAM budget |
@@ -96,7 +143,6 @@ Put them in `run.conf` or on the command line (`./run.sh play KEY=VAL`, `./play.
 | `VICTORY_AMBIENT_ALPHA` | `1` | dust, smoke and glass indoors: their light volume is held to this multiple of the light around, so the walls' sky light does not turn them into white specks and haze (`0`: the title's own; with ray tracing off) |
 | `VICTORY_DSTORAGE_CACHE_MB` | `2048` (`run.sh`) | MiB of the title's decoded file reads kept and copied again when asked for again (`0`: none); about 6,700 a second come from it while the camera turns |
 | `VICTORY_RECORDS` | on | `0`: descriptor records off |
-| `VICTORY_STAND_IN_REMAKE` | auto | stand-in views made anew, not copied (auto: where the host's views are 64 bytes) |
 | `VICTORY_TITLE_WATCHDOG` | off | `1`: the title's hang handlers (a cross-queue wait's and its heartbeat watchdog) stop the run as on the console |
 | `VICTORY_SKIP_BINK` | off | `1`: skip the title's movies that play once (logos, intro); `all`: the looping menu backgrounds too (they stay dark) |
 | `VICTORY_SKIP_INTRO` | off | `1`: skip only the intro movie, straight to the menu; the other movies play |
@@ -120,14 +166,26 @@ Put them in `run.conf` or on the command line (`./run.sh play KEY=VAL`, `./play.
 | `VICTORY_SWEEP_SETTLE` | off | `1`: the sweep of idle host objects first waits until the card has run everything sent (the card runs empty every 1.5 s, a long frame each time), as before |
 | `VICTORY_PANEL` | `1` | `compact` or `0`: the panel's initial state |
 | `SAFE` | `0` | `1`: conservative fallback switches |
+| `VICTORY_DSP_CONVOLUTION` | `shape` | convolution streams (reverb, TV and phone speakers): `shape` (upstream's rule, VIctory-xmem #457) passes a speaker filter (98 % of its response in the first 64 ms) five times louder and silences reverb; `auto` convolves each response in the layout it has (one in neither layout passes through dry; it crackles here), `samples` convolves every response as samples, `dry` passes blocks through, `0`: silent as before |
+| `VICTORY_DSP_IR_S` | `6` | seconds kept of each impulse response, faded over the last partition (a 6 s stereo response costs about 0.6 ms of mixer time per 1024-frame block) |
 | `MUTE` | `0` | `1`: no audio |
 | `VICTORY_AUDIO_RT` | `1` | `0`: the title's audio threads keep the priority Wine gives them. On: `tools/audio-rt.py` moves them to real-time priority (`SCHED_RR`) while the title plays, so a CPU the title saturates does not make the sound crackle with every frame dip. Needs a real-time limit (`ulimit -r`) of at least 10 |
 | `VICTORY_LATE_FENCE` | off | `1`: a queue's wait on a fence whose signal is already in the line of flights is met at once; its work goes to the card behind that signal instead of the sending thread waiting for the card to drain |
 | `VICTORY_LINE_PRIORITY` | off | A Windows thread priority (`1`, `2`, `15`) for the threads between the title and the card: the one that sends lists, the one that waits for late flights and the one that tells the title a fence was reached. No gain measured on the camera sweep at `2` |
+| `VICTORY_PRELUDE_THREADS` | off | e.g. `4` (up to 8): a submission's texture uploads are recorded by that many threads when there are 128 or more of them, instead of by the submitting thread alone while the card waits. A camera turn brings some hundreds at once. Camera sweep, same build: 41.4 / 42.3 ms a frame (99th percentile 83 / 86) with `4` against 45.9 / 47.2 (98) without |
+| `VICTORY_TILE_HEAP_MB` | unset | Series X: the size of the streaming heap the title asks for at start, in MiB (1024 to 6236, its own); 3977 is Series S's, for less pinned RAM (from VIctory-xmem, Simo) |
+| `VICTORY_TILE_HEAP_S` | off | `1`: Series S asks for the Series X streaming heap (6,236 MiB, or what `VICTORY_TILE_HEAP_MB` makes of it) instead of its own 3,977 MiB: 2.2 GiB more pinned RAM for a larger streaming cache. Camera sweep, same build: a quarter fewer page remaps (676,000 against 890,000 a run), 43.3 / 43.7 ms a frame against 45.6; texture uploads unchanged |
+| `VICTORY_TEXTURE_FENCE_REST` | off | e.g. `128`: a texture's piece given back is used again once the card has finished that many submissions past the newest that may name it, instead of resting five seconds by the clock (the rule of VIctory-xmem pull request #364, lucamzanon). Camera sweep with `VICTORY_PRELUDE_THREADS=4 VICTORY_TILE_HEAP_S=1`, same build: frames of 100 ms or more 13 / 12 against 45 / 17, 99th percentile 86 / 81 against 88 / 85, mean unchanged (40.3 / 40.5 against 42.7 / 40.2); no GPU faults |
+| `VICTORY_PARTS_ONE_CALL` | off | `1` (needs enhanced barriers): the parts of a submission joined by `VICTORY_JOIN_PARTS` go to the queue in one call, with a list that waits for everything before it between each two, instead of one call each (after VIctory-xmem pull request #330, Taylor Jones) |
+| `VICTORY_SHADOW_RANGES` | 2 | `2` to `16`: how many ranges taken whole a buffer copy remembers; a buffer read through more views than that has the end pages of the others copied again at each refresh (after VIctory-xmem pull request #368, lucamzanon) |
+| `VICTORY_ASK_AHEAD_SCOPED` | off | `1`: an asking ahead about written pages holds only the pages it asks about instead of all memory, so other threads' askings go on meanwhile (after VIctory-xmem pull request #312, Tommie Hansen) |
+| `VICTORY_LIST_RESETS_MOST` | `256` | a host command list reset that many times is let go and a new one made, instead of pooled for ever with the most command memory it ever held (8 resets while the PC's memory shared with the card is over 80 % of its budget); `0`: never (VIctory-xmem pull request #3, tbarnavon) |
+| `VICTORY_BORROW_RECORDING` | off | `1`: the title's own lists hold a host list only while they record, taking one from the pool at each reset (VIctory-xmem pull request #1, tbarnavon; written against "Kernel memory failure" on Windows) |
+| `VICTORY_PORT_CONSTANTS_ORDER_ALONE` | every kind | which indirect executions that read their arguments from title memory are clamped on their own, outside a batch: unset or `1` all of them (some 7,000 a frame; stops palms popping in and out), `dispatch` the dispatches, `shadow` the title's ray-traced shadow dispatches only, `0` none. The last three are faster upstream (VIctory-xmem pull request #445, Spel0) and not measured here |
 
 The switches of the shared memory are in [docs/unified-memory.md](docs/unified-memory.md#switches).
 
-How frame times, GPU timings (RGP), GPU memory (RMV) and the kernel's GPU scheduler are measured: [docs/profiling.md](docs/profiling.md). Results: [PCIe traffic](docs/pcie-traffic-rgp.md), [where GPU memory lives](docs/gpu-memory-rmv.md), [driving frames](docs/rgp-driving.md), [long frames while streaming](docs/long-frames-trace.md).
+How frame times, GPU timings (RGP), GPU memory (RMV) and the kernel's GPU scheduler are measured: [docs/profiling.md](docs/profiling.md). Results: [PCIe traffic](docs/pcie-traffic-rgp.md), [where GPU memory lives](docs/gpu-memory-rmv.md), [driving frames](docs/rgp-driving.md), [long frames while streaming](docs/long-frames-trace.md), [page-table updates that hold the card](docs/page-table-holds.md).
 
 ## Known issues
 
@@ -136,7 +194,18 @@ How frame times, GPU timings (RGP), GPU memory (RMV) and the kernel's GPU schedu
 - **Ray tracing** (`VICTORY_BVH_BUILDER=1`) is experimental and costly; some ray-tracing shaders hang RADV's compiler and are skipped (`warm-bad.txt`).
 - **Resolution does not buy speed** on PCIe 3.0: see [Measured](#measured).
 
-## Wine
+## Wine and Proton
+
+**Which Proton the measured numbers used.** Proton Experimental 11.0 (build 20261112, Wine 11.0), copied and changed in the two places below. (Its `win32u.so` is also changed, for an experiment this tree does not contain; nothing here calls it.)
+
+| Patch | Where | What it does |
+|---|---|---|
+| `patches/wine-viewtree-proton.patch` | `wineserver` | Mapped views looked up in a red-black tree instead of a list ([Wine bug 60868](https://bugs.winehq.org/show_bug.cgi?id=60868)): CachyOS's wine-cachyos commit `fd66dbca8e`, applied to Valve's Wine `5b557605` (the Wine of that Proton build). The title maps and unmaps hundreds of pages a frame; each is a wineserver call that walked every view. |
+| `patches/wine-writewatch.patch` | `ntdll.so` (unix side) | `NtGetWriteWatch` runs the kernel's `PAGEMAP_SCAN` after it lets go of Wine's `virtual_mutex`, not while holding it, so other threads' memory calls do not wait for the scan. |
+
+- **The easy route: GE-Proton 11-16 or newer** (install it with ProtonUp-Qt, or unpack `GE-Proton11-16-x86_64.tar.gz` from its releases into `~/.steam/steam/compatibilitytools.d`; then `PROTON=~/.steam/steam/compatibilitytools.d/GE-Proton11-16-x86_64`). It carries the same view tree in its own build (`patches/wine-hotfixes/em-fixups/0078-server-store-process-views-in-an-rb-tree.patch`). What it lacks is only `patches/wine-writewatch.patch`. Stock Proton Experimental and older GE-Proton have neither.
+- `./setup.sh` builds `patches/wine.patch` (another implementation of the same view tree, written for upstream Wine) into a `wineserver` **for system Wine only** (`USE_SYSTEM_WINE=1`). Neither Proton patch is applied by any script here. For a Proton you change yourself: copy its folder in `compatibilitytools.d`, build `wineserver` and `ntdll.so` from the same Wine source the Proton release was built from with `patches/wine-viewtree-proton.patch` and `patches/wine-writewatch.patch` applied, and replace them in `files/bin` and `files/lib/wine/x86_64-unix` of the copy. Point `PROTON` at the copy.
+- **Measured: GE-Proton 11-16 is as fast as the patched Proton.** Same build, same camera sweep, Series S: GE-Proton 11-16 44.4 and 39.6 ms a frame, the patched Proton 41.8 to 43.1 ms over six runs (mean 42.7). The write-watch patch shows no gain beyond that run-to-run spread; the view tree is in both.
 
 A crash in `ntdll.dll` (`RtlWakeAddressSingle`, a read near null) or a freeze
 at a random moment, minutes or hours in, is Wine's wait-on-address wake race,
@@ -147,7 +216,9 @@ the Wine or Proton you run on has it; if it does, use one that has that commit.
 
 - `patches/mesa.patch`: Mesa 26.3.1 RADV: title memory mapped at the title's addresses and mirrored for the card (alias map, mirror arena, `HIDDEN`/`REVEAL` for lazy mapping), lazy L2 writeback.
 - `patches/vkd3d.patch`: vkd3d-proton: the shader-visible descriptor heap's size without the Resizable-BAR gate.
-- `patches/wine.patch`: wineserver mapped-view lookup in a red-black tree (Wine bug 60868), for system Wine only.
+- `patches/wine.patch`: wineserver mapped-view lookup in a red-black tree (Wine bug 60868), for upstream Wine; built by `./setup.sh` for system Wine only.
+- `patches/wine-viewtree-proton.patch`: the view tree as built into the measured Proton (CachyOS wine-cachyos `fd66dbca8e` on Valve's Wine `5b557605`). Not built by any script.
+- `patches/wine-writewatch.patch`: ntdll `NtGetWriteWatch` scans outside `virtual_mutex` (the same idea is in Some1sm's clankerVI). Not built by any script; see [Wine and Proton](#wine-and-proton).
 
 Edit under `deps/<name>`, rebuild with `./setup.sh <name>`, save with `tools/patch.sh <name>`.
 

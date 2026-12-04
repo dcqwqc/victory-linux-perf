@@ -159,6 +159,12 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::quad_branches() {
             bytes.extend_from_slice(b"VICTORY_QUAD_BRANCHES=1");
         }
+        if victory_shader::emit::uniform_guest_loads() {
+            bytes.extend_from_slice(b"VICTORY_UNIFORM_GUEST_LOADS=1");
+        }
+        if victory_shader::emit::cluster_guest_loads() {
+            bytes.extend_from_slice(b"VICTORY_CLUSTER_GUEST_LOADS=1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

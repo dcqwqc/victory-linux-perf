@@ -174,8 +174,9 @@ impl Host {
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
             // `VICTORY_D3D12_DEBUG`: the debug layer, whose messages a
-            // refused pipeline's error then carries.
-            if std::env::var_os("VICTORY_D3D12_DEBUG").is_some() {
+            // refused pipeline's error then carries. Off for `0`, as every
+            // other `VICTORY_*` switch: only `0` is off.
+            if std::env::var("VICTORY_D3D12_DEBUG").is_ok_and(|v| v != "0") {
                 let mut debug: Option<ID3D12Debug> = None;
                 if D3D12GetDebugInterface(&mut debug).is_ok()
                     && let Some(debug) = debug

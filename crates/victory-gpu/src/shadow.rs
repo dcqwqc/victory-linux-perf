@@ -43,11 +43,12 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
-    /// Two ranges of title memory taken whole, the last one and the longest,
-    /// and the asking after which each was ([`Shadow::copy_stale`]). A page
+    /// Ranges of title memory taken whole and the asking after which each
+    /// was ([`Shadow::copy_stale`]): the last one and the longest, or with
+    /// `VICTORY_SHADOW_RANGES=<n>` up to n of them ([`ranges_kept`]). A page
     /// a range holds in part cannot say so in `copied`. Locked inside
     /// `copied`'s lock.
-    ranged: Mutex<[(usize, usize, u64); 2]>,
+    ranged: Mutex<Vec<(usize, usize, u64)>>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -830,6 +831,72 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
         for (a, b) in outside(from, to, busy) {
             shadow.copy(a, b);
         }
+    }
+}
+
+/// How many ranges taken whole a copy remembers ([`Shadow::ranged`]):
+/// `VICTORY_SHADOW_RANGES=<n>` (2 to 16), else 2, the last and the longest.
+/// A buffer read through more views than are remembered has the unaligned
+/// end pages of the others copied again at every refresh (VIctory-xmem pull
+/// request #368, lucamzanon: the big heap copy refreshed in 14 ranges a frame).
+fn ranges_kept() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_SHADOW_RANGES").ok().and_then(|v| v.trim().parse().ok()).map_or(2, |n: usize| n.clamp(2, 16)))
+}
+
+/// Notes `range` (from, to, asking) as taken whole among `ranged`, keeping
+/// at most `most`. With 2: the last one, and the longest (as always). Else
+/// the same range again only moves its asking on, ranges it holds and are
+/// not newer go, and when full the shortest goes.
+fn remember_range(ranged: &mut Vec<(usize, usize, u64)>, range: (usize, usize, u64), most: usize) {
+    let (from, to, now) = range;
+    if most <= 2 {
+        ranged.resize(2, (0, 0, 0));
+        ranged[0] = range;
+        if to - from >= ranged[1].1 - ranged[1].0 {
+            ranged[1] = range;
+        }
+        return;
+    }
+    ranged.retain(|r| !(from <= r.0 && r.1 <= to && r.2 <= now));
+    if ranged.len() >= most
+        && let Some(shortest) = (0..ranged.len()).min_by_key(|&i| ranged[i].1 - ranged[i].0)
+    {
+        ranged.swap_remove(shortest);
+    }
+    ranged.push(range);
+}
+
+/// The latest asking after which one of `ranged` that holds `[from, to)` was
+/// taken whole (0: none).
+fn ranged_at(ranged: &[(usize, usize, u64)], from: usize, to: usize) -> u64 {
+    ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+}
+
+#[cfg(test)]
+mod ranged_tests {
+    use super::{ranged_at, remember_range};
+
+    /// With more than two kept, a buffer read through several views keeps
+    /// each one: the third view's range is still known after a fourth.
+    #[test]
+    fn more_views_taken_whole_are_remembered() {
+        let mut ranged = Vec::new();
+        for (i, at) in [0usize, 0x10000, 0x20000, 0x30000].into_iter().enumerate() {
+            remember_range(&mut ranged, (at, at + 0x8000, 10 + i as u64), 16);
+        }
+        assert_eq!(ranged_at(&ranged, 0x10000, 0x18000), 11);
+        assert_eq!(ranged_at(&ranged, 0x30000, 0x38000), 13);
+        // A range that holds two of them, newer, takes their place.
+        remember_range(&mut ranged, (0, 0x18000, 20), 16);
+        assert_eq!(ranged_at(&ranged, 0x10000, 0x18000), 20);
+        assert_eq!(ranged.len(), 3);
+        // Two kept: the last and the longest, as before.
+        let mut two = Vec::new();
+        for (i, at) in [0usize, 0x10000, 0x20000].into_iter().enumerate() {
+            remember_range(&mut two, (at, at + 0x8000, 10 + i as u64), 2);
+        }
+        assert_eq!(ranged_at(&two, 0x10000, 0x18000), 0);
     }
 }
 
@@ -4579,8 +4646,7 @@ impl Shadow {
     /// The latest asking after which a range that holds `[from, to)` was
     /// taken whole (0: none is known). The caller holds `copied`'s lock.
     fn ranged(&self, from: usize, to: usize) -> u64 {
-        let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-        ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
+        ranged_at(&self.ranged.lock().unwrap_or_else(|e| e.into_inner()), from, to)
     }
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
@@ -4729,10 +4795,7 @@ impl Shadow {
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
-            ranged[0] = (from, to, now);
-            if to - from >= ranged[1].1 - ranged[1].0 {
-                ranged[1] = (from, to, now);
-            }
+            remember_range(&mut ranged, (from, to, now), ranges_kept());
         }
         bytes
     }

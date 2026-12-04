@@ -768,9 +768,10 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+    let not = crate::descriptor::host::STOOD_NOT.swap(0, Relaxed) as f64 / frames;
     let (held, free) = canon().map_or((0, 0), |c| (c.next.load(Relaxed).min(SLOTS), c.free.lock().unwrap_or_else(|e| e.into_inner()).len()));
     tracing::info!(
-        "records per frame: {:.0} title slots told, {:.0} changed what they name, {:.1} named a view slot given away; {:.1} view slots made, {:.1} put to rest, {:.1} freed ({held} taken so far, {free} free again), {:.1} stood in for by what their slot showed; {:.0} tables looked at by draws, {:.0} of their views brought up to date ({:.0} not made yet, {:.0} written by the shader, {:.0} after the list changed, {:.0} first in the list); outside the card's reach: {:.0} copied for a draw ({:.1} KB), {:.0} left; {:.2} buffer views by number made on a copy apart from title memory; {:.0} tables' bases given outside the tables looked at; {:.1} views by number not made for want of their memory",
+        "records per frame: {:.0} title slots told, {:.0} changed what they name, {:.1} named a view slot given away; {:.1} view slots made, {:.1} put to rest, {:.1} freed ({held} taken so far, {free} free again), {:.1} stood in for by what their slot showed ({not:.1} not: that slot changed meanwhile); {:.0} tables looked at by draws, {:.0} of their views brought up to date ({:.0} not made yet, {:.0} written by the shader, {:.0} after the list changed, {:.0} first in the list); outside the card's reach: {:.0} copied for a draw ({:.1} KB), {:.0} left; {:.2} buffer views by number made on a copy apart from title memory; {:.0} tables' bases given outside the tables looked at; {:.1} views by number not made for want of their memory",
         s[TOLD], s[MOVED], s[STALE], s[MADE], s[RESTED], s[FREED], s[STOOD], s[SCANNED], s[SLOW], s[FRESH], s[WRITTEN], s[AGAIN], s[FIRST], s[COPIED], s[COPIED_BYTES] / 1024.0, s[LEFT], s[APART], s[UNPLANNED], s[UNMADE]
     );
 }

@@ -292,7 +292,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        // A list reset many times holds the most command memory it ever
+        // had: it goes (`HostList::worn`).
+        if !ran.contains(&i) || host.worn() || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -583,6 +585,13 @@ fn new_list(
     object::hand_out(LIST, boxed(kind, pipeline, false), iid, &LIST_IIDS, out)
 }
 
+/// `VICTORY_BORROW_RECORDING` (see [`boxed`]).
+#[cfg(windows)]
+pub(crate) fn borrow_recording() -> bool {
+    static BORROW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BORROW.get_or_init(|| crate::switch::on("VICTORY_BORROW_RECORDING"))
+}
+
 /// A list; with `thin` one whose calls are written down (it has no host list).
 fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
     #[cfg(not(windows))]
@@ -614,8 +623,16 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
                 None
             }
         }),
+        // `VICTORY_BORROW_RECORDING=1`: the title's own lists too (not only
+        // `VICTORY_THIN`'s) give their host list up when submitted and take
+        // one from the pool ([`fresh_list`]) at their next reset, instead of
+        // a new closed one at once. Each list the title has then holds a host
+        // list only while it records: the title keeps some 730 lists, and on
+        // an RX 6900 XT under Windows ~1,100 host lists alive (each with its
+        // allocators, prelude and indirect budget) ended every run with
+        // "Kernel memory failure" in the world's first minutes.
         #[cfg(windows)]
-        borrow_recording: false,
+        borrow_recording: !thin && borrow_recording(),
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();

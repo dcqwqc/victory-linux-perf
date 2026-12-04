@@ -1,0 +1,32 @@
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -7111,6 +7111,7 @@
+ {
+     NTSTATUS status = STATUS_SUCCESS;
+     sigset_t sigset;
++    BOOL scan_unlocked = FALSE;
+ 
+     size = ROUND_SIZE( base, size, page_mask );
+     base = ROUND_ADDR( base, page_mask );
+@@ -7132,7 +7133,11 @@
+         char *addr = base;
+         char *end = addr + size;
+ 
+-        if (use_kernel_writewatch)
++        if (use_kernel_writewatch && !(flags & WRITE_WATCH_FLAG_RESET && enable_write_exceptions))
++            /* PAGEMAP_SCAN reads and resets the kernel's write-protect bits atomically per page and
++             * needs no view state: it runs below, after virtual_mutex is left. */
++            scan_unlocked = TRUE;
++        else if (use_kernel_writewatch)
+             kernel_get_write_watches( base, size, addresses, count, flags & WRITE_WATCH_FLAG_RESET );
+         else
+         {
+@@ -7157,6 +7162,8 @@
+     else status = STATUS_INVALID_PARAMETER;
+ 
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    if (scan_unlocked)
++        kernel_get_write_watches( base, size, addresses, count, flags & WRITE_WATCH_FLAG_RESET );
+     return status;
+ }
+ 

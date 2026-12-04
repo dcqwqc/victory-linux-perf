@@ -619,6 +619,66 @@ impl Drop for Asking {
     }
 }
 
+/// With [`scoped_ahead`], standalone ahead askings ([`ask_ahead`]) still
+/// publish one after another; a whole-submission asking holds everything.
+static AHEAD_BATCH: Mutex<()> = Mutex::new(());
+
+/// `VICTORY_ASK_AHEAD_SCOPED=1` (off by default): a standalone ahead asking
+/// holds the pages of its runs, the gaps it bridges included, instead of
+/// all of memory, so threads asking about other pages go on meanwhile
+/// (VIctory-xmem pull request #312, Tommie Hansen, after MiniVI #324).
+fn scoped_ahead() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ASK_AHEAD_SCOPED"))
+}
+
+/// Whether `[first, last)` meets any of `ranges` (sorted, apart).
+fn meets_any(ranges: &[(usize, usize)], first: usize, last: usize) -> bool {
+    ranges.get(ranges.partition_point(|&(_, end)| end <= first)).is_some_and(|&(start, _)| start < last)
+}
+
+/// Page ranges (sorted, apart) held in [`ASKING`] together until dropped.
+struct AskingMany(Vec<(usize, usize)>);
+
+impl AskingMany {
+    fn hold(mut ranges: Vec<(usize, usize)>) -> AskingMany {
+        ranges.sort_unstable();
+        let mut union: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for (first, last) in ranges {
+            match union.last_mut() {
+                Some((_, end)) if first <= *end => *end = (*end).max(last),
+                _ => union.push((first, last)),
+            }
+        }
+        let meets = |held: &[(usize, usize)]| held.iter().any(|&(a, b)| meets_any(&union, a, b));
+        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        if meets(&held) {
+            held = waited(0, || {
+                let mut held = held;
+                while meets(&held) {
+                    held = ASKING.1.wait(held).unwrap_or_else(|e| e.into_inner());
+                }
+                held
+            });
+        }
+        held.extend_from_slice(&union);
+        AskingMany(union)
+    }
+}
+
+impl Drop for AskingMany {
+    fn drop(&mut self) {
+        let mut held = ASKING.0.lock().unwrap_or_else(|e| e.into_inner());
+        for range in &self.0 {
+            if let Some(i) = held.iter().position(|r| r == range) {
+                held.swap_remove(i);
+            }
+        }
+        drop(held);
+        ASKING.1.notify_all();
+    }
+}
+
 thread_local! {
     /// Room for the kernel's answer.
     static FOUND: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -782,8 +842,6 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
     if journal().kept {
         return;
     }
-    let _all = (!held).then(Asking::hold_all);
-    let (mut asked, mut written) = (Vec::new(), Vec::new());
     let mut runs = Vec::new();
     let mut i = 0;
     while i < pieces.len() {
@@ -797,12 +855,21 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
             last = last.max(pieces[k].1);
             k += 1;
         }
-        runs.push(i..k);
+        runs.push((i..k, (first, last)));
         i = k;
     }
+    let scoped = !held && scoped_ahead();
+    let _batch = scoped.then(|| AHEAD_BATCH.lock().unwrap_or_else(|e| e.into_inner()));
+    let _some = scoped.then(|| AskingMany::hold(runs.iter().map(|r| r.1).collect()));
+    let _all = (!held && !scoped).then(Asking::hold_all);
+    // A whole submission's asking may have stood up while this one waited.
+    if scoped && journal().kept {
+        return;
+    }
+    let (mut asked, mut written) = (Vec::new(), Vec::new());
     for (a, w) in spread_each(runs.len(), |r| {
         let (mut a, mut w) = (Vec::new(), Vec::new());
-        ask_run(&pieces[runs[r].clone()], &mut a, &mut w);
+        ask_run(&pieces[runs[r].0.clone()], &mut a, &mut w);
         (a, w)
     }) {
         asked.extend(a);
@@ -1811,6 +1878,15 @@ impl Bits {
 
     /// Whether the bits of all of `[first, last)` are set (not so of none).
     fn all(&self, first: usize, last: usize) -> bool {
+        self.all_ordered(first, last, std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn all_ordered(
+        &self,
+        first: usize,
+        last: usize,
+        ordering: std::sync::atomic::Ordering,
+    ) -> bool {
         let mut block = first;
         while block < last {
             let word = block / 64;
@@ -1819,7 +1895,7 @@ impl Bits {
             let Some(piece) = self.piece(word) else {
                 return false;
             };
-            if piece[word % Bits::WORDS].load(std::sync::atomic::Ordering::Acquire) & mask != mask {
+            if piece[word % Bits::WORDS].load(ordering) & mask != mask {
                 return false;
             }
             block = until;
@@ -2331,6 +2407,16 @@ impl Blocks {
         self.word(block / 64) >> (block % 64) & 1 != 0
     }
 
+    /// Covers the whole range without enumerating its set bits.
+    fn covers(&self, first: usize, last: usize) -> bool {
+        // Guard writers may also hold the shared lock. Keep the same word
+        // load order as the range iterator before the separate BESIDE check.
+        first == last
+            || self
+                .0
+                .all_ordered(first, last, std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Whether it was not there.
     fn insert(&self, block: usize) -> bool {
         self.0.set_was(block) == Some(false)
@@ -2837,7 +2923,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
         let of = |g: &Guards| -> Option<Vec<usize>> {
-            if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) {
+            if g.clean.covers(first, last) && !BESIDE.any(first, last) {
                 return None;
             }
             Some(g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect())
@@ -2920,7 +3006,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             if g.clean.contains(block) {
                 continue;
             }
-            if cover(&g, block, block + 1, None) {
+            if cleanable(block) && cover(&g, block, block + 1, None) {
                 g.clean.insert(block);
             }
         } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
@@ -2945,10 +3031,15 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
 /// another range's) is left as it is, written: told so now, and looked at
 /// again at the next asking.
 fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::time::Duration) -> Vec<usize> {
-    if !came.is_empty() {
-        // (Changes no block's protection: the sets of what is where.)
+    // The sets of what is where, a part at a time: a remap brings thousands
+    // of blocks at once, and walked under one hold every fault meanwhile
+    // waited for all of them (one hold of 167 ms was measured upstream,
+    // VIctory-xmem ba02ef79a, delacor). The sets change no block's
+    // protection, and only the thread mapping a block touches it here.
+    const PER_HOLD: usize = 256;
+    for part in came.chunks(PER_HOLD) {
         let mut g = guards_timed();
-        for &(block, view) in came {
+        for &(block, view) in part {
             if g.absent.remove(block) && !view {
                 g.foreign.insert(block);
             }
@@ -2984,7 +3075,11 @@ fn guard_shared(first: usize, last: usize, came: &[(usize, bool)], rest: std::ti
             }
             // (No other claim is held here.)
             let mut claims = Claims::wait_for(&[block]);
-            if g.protected.contains(block) && !g.clean.contains(block) && cover(&g, block, block + 1, Some(&mut claims)) {
+            if g.protected.contains(block)
+                && !g.clean.contains(block)
+                && cleanable(block)
+                && cover(&g, block, block + 1, Some(&mut claims))
+            {
                 g.clean.insert(block);
             }
         } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
@@ -3102,6 +3197,13 @@ pub(crate) fn view_guard() -> bool {
 /// because a view of theirs was mapped; since the start.
 #[cfg(feature = "diagnostics")]
 pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// A block may be told clean only where every other view of its page can be
+/// made read-only: [`elsewhere`] leaves out pages shown in more than
+/// `MANY_VIEWS` views, so a block of one of those is never clean.
+fn cleanable(block: usize) -> bool {
+    !crate::inplace::shown_in_many_views(block * BLOCK)
+}
 
 /// Of the blocks `[from, to)`, which are read-only by our hand where they
 /// can be: every other view of their pages is made read-only too. Where one
@@ -4195,6 +4297,28 @@ mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    /// Scoped askings hold only their pages: one about other pages, the
+    /// gap between two runs excluded, goes on; one about the same waits.
+    #[test]
+    fn scoped_askings_hold_only_their_pages() {
+        const AT: usize = usize::MAX / 2;
+        let held = AskingMany::hold(vec![(AT + 40, AT + 50), (AT + 10, AT + 20), (AT + 15, AT + 22)]);
+        assert_eq!(held.0, [(AT + 10, AT + 22), (AT + 40, AT + 50)]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let other = std::thread::spawn(move || {
+            drop(AskingMany::hold(vec![(AT + 25, AT + 30)]));
+            tx.send("apart").unwrap();
+            drop(AskingMany::hold(vec![(AT + 45, AT + 46)]));
+            tx.send("same").unwrap();
+        });
+        let wait = std::time::Duration::from_secs(5);
+        assert_eq!(rx.recv_timeout(wait), Ok("apart"));
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(200)).is_err());
+        drop(held);
+        assert_eq!(rx.recv_timeout(wait), Ok("same"));
+        other.join().unwrap();
+    }
 
     #[test]
     fn written_pages_are_reported_to_every_asker() {
@@ -5356,6 +5480,24 @@ mod tests {
         // SAFETY: the guarded view, opened by the handler.
         unsafe { ((one + 8) as *mut u8).write(1) };
         assert_eq!(guard(one, one + BLOCK), Some(vec![one / PAGE]));
+        title_memory_remapped(filler, MANY_VIEWS * BLOCK);
+        drop_views(section, &[one, two], BLOCK);
+    }
+
+    /// A page shown in more than `MANY_VIEWS` views is not cleanable: its
+    /// other views are left writable, so [`cover`] cannot cover it and a
+    /// block of it must never be told clean.
+    #[test]
+    fn a_page_of_many_views_is_not_cleanable() {
+        let (section, one, two) = two_views(BLOCK);
+        assert!(cleanable(one / BLOCK), "two views: coverable");
+        // (Not where `a_page_of_many_views_is_guarded_one_view_at_a_time`
+        // puts its own: run together, each took the other's views away.)
+        let filler = one + (1 << 44);
+        for n in 0..MANY_VIEWS {
+            crate::inplace::title_memory_view(filler + n * BLOCK, BLOCK, section, 0);
+        }
+        assert!(!cleanable(one / BLOCK), "66 views: not coverable");
         title_memory_remapped(filler, MANY_VIEWS * BLOCK);
         drop_views(section, &[one, two], BLOCK);
     }

@@ -557,38 +557,108 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
-/// Once a second, before a submission starts: lets go of what nothing
-/// names any more (copies of windows of title memory, staging buffers,
-/// host copies of textures the title fills).
-/// `VICTORY_SWEEP=0` keeps everything, as before.
-fn sweep() {
+/// Before a submission starts: lets go of what nothing names any more
+/// (copies of windows of title memory, staging buffers, host copies of
+/// textures the title fills), a step at a time ([`sweep_steps`]; `all`:
+/// every step due at once). `VICTORY_SWEEP=0` keeps everything, as before.
+fn sweep(all: bool) {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
-    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    sweep_steps(all);
+}
+
+/// The sweep's steps, each once a second. Taken together they held the
+/// submitting thread 25-47 ms at once in a busy scene (a timeline of the
+/// dec3 build, a frame of that every second); one at a time, a fifth of a
+/// second apart, a frame waits for one step at most. `all`: every step
+/// that is due at once (after a drain made for them, `VICTORY_SWEEP_SETTLE=1`).
+fn sweep_steps(all: bool) {
+    const STEPS: usize = 5;
+    const NAMES: [&str; STEPS] = [
+        "sweep: the pools' room",
+        "sweep: the pipeline library",
+        "sweep: host copies of windows",
+        "sweep: staging buffers of textures",
+        "sweep: host copies of textures",
+    ];
+    static LAST: [std::sync::atomic::AtomicU64; STEPS] =
+        [const { std::sync::atomic::AtomicU64::new(0) }; STEPS];
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static STEP_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
-    let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
-        || LAST
+    let spaced = 1000 / STEPS as u64;
+    for _ in 0..STEPS {
+        let step = NEXT.load(Ordering::Relaxed) % STEPS;
+        let last = LAST[step].load(Ordering::Relaxed);
+        // Each step once a second, and (unless `all`) one step per a fifth
+        // of a second, so that two never fall on one submission.
+        if now < last + 1000 || (!all && now < STEP_AT.load(Ordering::Relaxed) + spaced) {
+            return;
+        }
+        if LAST[step]
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
+        {
+            return;
+        }
+        NEXT.store(step + 1, Ordering::Relaxed);
+        STEP_AT.store(now, Ordering::Relaxed);
+        let began = crate::clock::Instant::now();
+        let _span = crate::timeline::span(NAMES[step]);
+        match step {
+            0 => {
+                #[cfg(feature = "diagnostics")]
+                crate::book::check();
+                crate::residency::refresh();
+                if crate::residency::pressured() {
+                    trim_spare_chunks();
+                }
+                crate::pool::room(host().and_then(|h| h.video_memory()));
+            }
+            1 => crate::pipeline::trim_library(),
+            2 => crate::shadow::let_go_idle(),
+            3 => crate::texture::let_go_idle(),
+            _ => crate::resource::let_go_idle(),
+        }
+        sweep_step_timed(NAMES[step], began.elapsed());
+        if !all {
+            return;
+        }
+    }
+}
+
+/// A sweep step of 5 ms or more gets a line (at most 1,000 of them), to
+/// find which one holds the submitting thread.
+fn sweep_step_timed(name: &str, took: std::time::Duration) {
+    static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let ms = took.as_secs_f64() * 1000.0;
+    if ms >= 5.0 && TOLD.fetch_add(1, Ordering::Relaxed) < 1000 {
+        tracing::info!(step = name, ms = format_args!("{ms:.2}"), "a long sweep step");
+    }
+}
+
+/// Whether the PC's memory shared with the card is over 80 % of its budget
+/// (asked at most every 100 ms): see [`HostList::worn`].
+pub(crate) fn shared_memory_pressed() -> bool {
+    static AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static PRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let now = now_ms();
+    let at = AT.load(Ordering::Relaxed);
+    if (at == 0 || now.saturating_sub(at) >= 100)
+        && AT.compare_exchange(at, now.max(1), Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        && let Some([_, _, budget, used]) = host().and_then(|h| h.video_memory())
+        && budget > 0
     {
-        return;
+        let pressed = used.saturating_mul(100) / budget >= 80;
+        if PRESSED.swap(pressed, Ordering::Relaxed) != pressed {
+            tracing::info!(used_mb = used >> 20, budget_mb = budget >> 20, pressed, "the PC's memory shared with the card");
+        }
     }
-    #[cfg(feature = "diagnostics")]
-    crate::book::check();
-    crate::residency::refresh();
-    if crate::residency::pressured() {
-        trim_spare_chunks();
-    }
-    crate::pool::room(host().and_then(|h| h.video_memory()));
-    crate::pipeline::trim_library();
-    crate::shadow::let_go_idle();
-    crate::texture::let_go_idle();
-    crate::resource::let_go_idle();
+    PRESSED.load(Ordering::Relaxed)
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -1386,6 +1456,9 @@ pub(crate) struct HostList {
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: OnceLock<Option<Prelude>>,
+    /// More lists for a prelude with many uploads, recorded by several
+    /// threads at once ([`prelude_pieces`]); they run after it, in order.
+    prelude_more: Mutex<Vec<Prelude>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -1412,6 +1485,8 @@ pub(crate) struct HostList {
     /// depends on ([`HostList::changed_something`]); no two lists have the
     /// same.
     epoch: std::sync::atomic::AtomicU64,
+    /// Resets since the list was made ([`HostList::worn`]).
+    resets: AtomicU32,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -1426,6 +1501,42 @@ pub(crate) struct HostList {
 
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+
+/// How many lists at most a prelude of `uploads` uploads is recorded on,
+/// each by a thread of its own (`VICTORY_PRELUDE_THREADS`, 1 unless set: the
+/// submitting thread alone). A camera turn brings some hundreds of uploads
+/// into one prelude, about 19 microseconds each in the driver, and the card
+/// has nothing of the submission until they are recorded. Under 128 uploads
+/// waking a helper costs more than it saves.
+fn prelude_pieces(uploads: usize) -> usize {
+    match crate::land::prelude_threads() {
+        threads if threads > 1 && uploads >= 128 => threads,
+        _ => 1,
+    }
+}
+
+/// Preludes recorded by several threads, their uploads, the lists used.
+static PRELUDE_SPREAD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// `VICTORY_PARTS_ONE_CALL=1` (off by default; needs enhanced barriers): a
+/// flight's parts joined by `VICTORY_JOIN_PARTS` go to the queue in one
+/// call, a list that waits for everything before it between each two,
+/// instead of a call each. Upstream measured the graphics queue idle 2-8 ms
+/// a frame at the boundaries between kernel submissions; each call is one.
+fn parts_in_one_call() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var_os("VICTORY_PARTS_ONE_CALL").is_some_and(|v| v == "1");
+        let on = asked && crate::waits::precise();
+        if asked {
+            tracing::info!(on, "a flight's joined parts go to the queue in one call (VICTORY_PARTS_ONE_CALL; needs enhanced barriers)");
+        }
+        on
+    })
+}
+
+/// Flights sent ahead with joined parts: in a call each, and in one call.
+static PARTS_CALLS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Whether a host list's prelude is made when the list first needs one. A
 /// prelude runs the texture transitions and twin copies a list needs before
@@ -4570,6 +4681,32 @@ impl Host {
         }
     }
 
+    /// A closed list that waits for everything before it on the card
+    /// ([`place::wait_for_all`]), from lists of ours made once and used again
+    /// once the submission they went with has run; `None` if none could be
+    /// made. `sent`: the submission it goes with.
+    fn barrier_list(&self, sent: u64) -> Option<ID3D12CommandList> {
+        static BARRIERS: Mutex<std::collections::VecDeque<(u64, Prelude)>> = Mutex::new(std::collections::VecDeque::new());
+        let finished = FINISHED.load(Ordering::Acquire);
+        let mut pool = BARRIERS.lock().unwrap_or_else(|e| e.into_inner());
+        let (allocator, list) = match pool.front() {
+            Some(&(after, _)) if after <= finished => pool.pop_front()?.1,
+            _ => self.make_prelude()?,
+        };
+        // SAFETY: the card is through with the list (its submission finished)
+        // or it is new; recorded and closed here alone, under the pool's lock.
+        let recorded = unsafe {
+            allocator.Reset().and_then(|()| {
+                list.Reset(&allocator, None)?;
+                place::wait_for_all(self, &list);
+                list.Close()
+            })
+        };
+        let made = recorded.ok().and_then(|()| list.cast::<ID3D12CommandList>().ok());
+        pool.push_back((sent, (allocator, list)));
+        made
+    }
+
     /// An allocator and a closed list for a prelude.
     fn make_prelude(&self) -> Option<Prelude> {
         // SAFETY: plain object creation.
@@ -4644,6 +4781,7 @@ impl Host {
                 twins: Mutex::default(),
                 plane_late: Mutex::default(),
                 prelude,
+                prelude_more: Mutex::default(),
                 pipelines,
                 #[cfg(feature = "diagnostics")]
                 indirects,
@@ -4654,6 +4792,7 @@ impl Host {
                 coming: Mutex::default(),
                 arena_uses: Default::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
+                resets: AtomicU32::new(0),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -6172,13 +6311,14 @@ impl Host {
                 upcheck::at_rest(self);
             }
             crate::um::check(self);
-            sweep();
+            sweep(false);
             SWEPT.store(now_ms(), Ordering::Relaxed);
         } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: the sweep runs with flights in the
             // air, and the checks that want rest wait for a moment that has
-            // it (with `VICTORY_SWEEP_SETTLE=1` one is made for them).
+            // it (with `VICTORY_SWEEP_SETTLE=1` one is made for them, and
+            // every step due runs at once).
             if sweep_settles() {
                 self.settle(&mut submitted, WHY_SYNC);
                 if upcheck::on() {
@@ -6186,7 +6326,7 @@ impl Host {
                 }
                 crate::um::check(self);
             }
-            sweep();
+            sweep(sweep_settles());
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }
         let behind = late && flying();
@@ -6277,7 +6417,7 @@ impl Host {
         for (_run, list) in runs.iter().enumerate() {
             let (uploads, mut prepared) = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude(&uploads, this_submission, &mut prepared) {
+            for prelude in list.prelude(&uploads, this_submission, &mut prepared) {
                 #[cfg(feature = "diagnostics")]
                 marks.push((lists.len(), crate::copystat::Timed::Prelude));
                 lists.push(Some(prelude));
@@ -6380,12 +6520,40 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            // With `VICTORY_PARTS_ONE_CALL=1` the joined parts go to the queue
+            // in one call, a list that waits for everything before it between
+            // each two, so that a part sees the one before it finished, as a
+            // call boundary gives (VIctory-xmem pull request #330, Taylor
+            // Jones; written for this tree's lists).
+            let inside: Vec<usize> = cuts.iter().copied().filter(|&c| c > 0 && c < lists.len()).collect();
+            let one: Option<Vec<Option<ID3D12CommandList>>> = (!inside.is_empty() && parts_in_one_call())
+                .then(|| {
+                    let mut out = Vec::with_capacity(lists.len() + inside.len());
+                    for (i, list) in lists.iter().enumerate() {
+                        if inside.contains(&i) {
+                            out.push(Some(self.barrier_list(*submitted)?));
+                        }
+                        out.push(list.clone());
+                    }
+                    Some(out)
+                })
+                .flatten();
+            if !inside.is_empty() {
+                let n = PARTS_CALLS[usize::from(one.is_some())].fetch_add(1, Ordering::Relaxed) + 1;
+                if one.is_some() && n.is_power_of_two() {
+                    tracing::info!(n, separate = PARTS_CALLS[0].load(Ordering::Relaxed), "flights with joined parts sent in one call (VICTORY_PARTS_ONE_CALL)");
+                }
+            }
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
-                let mut from = 0;
-                for to in cuts.into_iter().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
-                    from = to;
+                if let Some(one) = &one {
+                    self.queue.ExecuteCommandLists(one);
+                } else {
+                    let mut from = 0;
+                    for to in cuts.into_iter().chain([lists.len()]) {
+                        self.queue.ExecuteCommandLists(&lists[from..to]);
+                        from = to;
+                    }
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
@@ -7016,6 +7184,7 @@ impl HostList {
     /// for).
     pub(crate) fn reset(&self) {
         self.arena_uses.store(false,Ordering::Release);
+        self.resets.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         if crate::gpuvm::on() { self.gpuvm.lock().unwrap_or_else(|e| e.into_inner()).clear(); }
         self.changed_something();
@@ -7062,6 +7231,25 @@ impl HostList {
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+    }
+
+    /// Whether this list has been reset often enough to be thrown away
+    /// rather than used again ([`crate::list`]'s pool). A command allocator
+    /// keeps the most memory it ever held until it is destroyed, and on AMD's
+    /// Windows driver that memory is the PC's memory shared with the card:
+    /// ~1,100 lists that each once recorded a heavy frame filled it (9 GB of
+    /// a 15.5 GB budget) and the device was removed with "Kernel memory
+    /// failure" (RX 6900 XT). After `VICTORY_LIST_RESETS_MOST` resets
+    /// (default 256), or 8 while that memory is over 80 % of its budget, the
+    /// list goes and a new one takes its place. (From crossducking/RAZDA4A-XEN
+    /// 7e9c3b90, its `max_resets`.)
+    pub(crate) fn worn(&self) -> bool {
+        static MOST: OnceLock<u32> = OnceLock::new();
+        let most = *MOST.get_or_init(|| {
+            std::env::var("VICTORY_LIST_RESETS_MOST").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256)
+        });
+        let most = if shared_memory_pressed() { most.min(8) } else { most };
+        most != 0 && self.resets.load(Ordering::Relaxed) >= most
     }
 
     /// Something changed in this list that bringing a draw's textures and
@@ -7406,7 +7594,7 @@ impl HostList {
     /// from the other, if a list submitted earlier left it behind. For
     /// title-written textures refreshed on this submission (`uploads`), it
     /// records `CopyTextureRegion` right before the list runs.
-    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, (bool, u32))], submission: u64, prepared: &mut upload_identity::Prepared<crate::texture::UploadProof>) -> Option<ID3D12CommandList> {
+    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, (bool, u32))], submission: u64, prepared: &mut upload_identity::Prepared<crate::texture::UploadProof>) -> Vec<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -7507,7 +7695,7 @@ impl HostList {
         }));
         let arena = if self.arena_uses.load(Ordering::Acquire) { crate::memory::card::take() } else { Vec::new() };
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && arena.is_empty() {
-            return None;
+            return Vec::new();
         }
         let Some((allocator, list)) = self
             .prelude
@@ -7516,6 +7704,37 @@ impl HostList {
         else {
             fail(format_args!("no host list for a state prelude"));
         };
+        // Many uploads: several threads record them, each on a list of its
+        // own, in chunks taken as the threads come: a helper that wakes late
+        // takes fewer and the submitting thread, which takes them too, never
+        // waits for work nobody began. The lists run in the order the
+        // threads came, not the uploads'. That is nothing to a texture with
+        // one upload here (nine in ten). The others' (a texture viewed from
+        // two first levels has two, into levels they share) are recorded
+        // behind them, on the last list, in their order.
+        /// Uploads a thread takes at a time: as many copies as the layer
+        /// below gathers before it writes their barriers.
+        const CHUNK: usize = 32;
+        let mut more = self.prelude_more.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lists = prelude_pieces(uploads.len());
+        // The uploads spread (their places), and the ones kept in order.
+        let (mut alone, mut kept) = (Vec::new(), Vec::new());
+        if lists > 1 {
+            let texture = |i: usize| std::sync::Arc::as_ptr(&uploads[i].0.copy) as usize;
+            let mut times: std::collections::HashMap<usize, u32> = std::collections::HashMap::with_capacity(uploads.len());
+            for i in 0..uploads.len() {
+                *times.entry(texture(i)).or_default() += 1;
+            }
+            (alone, kept) = (0..uploads.len()).partition(|&i| times[&texture(i)] == 1);
+            lists = prelude_pieces(alone.len());
+        }
+        let cuts: Vec<usize> = (0..alone.len()).step_by(CHUNK).chain([alone.len()]).collect();
+        while lists > 1 && more.len() + 1 < lists {
+            match host().and_then(|h| h.make_prelude()) {
+                Some(prelude) => more.push(prelude),
+                None => lists = 1,
+            }
+        }
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
         let recorded = unsafe {
@@ -7531,6 +7750,9 @@ impl HostList {
                     record_twin_copy(list, &depth.texture, twin, *colour);
                 }
                 crate::memory::card::record(self,list,&arena);
+                if lists > 1 {
+                    return Ok(());
+                }
                 for (upload, (_, levels)) in uploads {
                     upload.record(self, list, *levels);
                 }
@@ -7543,12 +7765,95 @@ impl HostList {
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
-        let commands = list.cast().unwrap_or_else(|e| fail(format_args!("a recorded state prelude could not be submitted ({e})")));
+        let mut used = 1;
+        if lists > 1 {
+            struct Shared<T>(T);
+            // SAFETY: a list and its allocator are used by one thread, the
+            // one that took their place; the rest is read.
+            unsafe impl<T> Sync for Shared<T> {}
+            impl<T> Shared<T> {
+                fn get(&self) -> &T {
+                    &self.0
+                }
+            }
+            thread_local! {
+                /// The recording this thread last took part in, and its list's place.
+                static MINE: std::cell::Cell<(u64, usize)> = const { std::cell::Cell::new((0, 0)) };
+            }
+            static RECORDINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let recording = RECORDINGS.fetch_add(1, Ordering::Relaxed);
+            let places = std::sync::atomic::AtomicUsize::new(0);
+            let shared = Shared((self, list, &more[..], uploads, &cuts[..], &alone[..]));
+            let failed = Mutex::new(None::<String>);
+            crate::land::each_prelude(cuts.len() - 1, &|chunk| {
+                let (host_list, first, more, uploads, cuts, alone) = *shared.get();
+                // SAFETY: as above; the list is this thread's alone until
+                // every chunk is done.
+                let recorded = unsafe {
+                    (|| {
+                        let (was, mut place) = MINE.get();
+                        if was != recording {
+                            // (The first place is the prelude itself, open
+                            // behind what it begins with.)
+                            place = places.fetch_add(1, Ordering::Relaxed);
+                            MINE.set((recording, place));
+                            if place > 0 {
+                                let (allocator, list) = &more[place - 1];
+                                allocator.Reset()?;
+                                list.Reset(allocator, None)?;
+                            }
+                        }
+                        let list = if place == 0 { first } else { &more[place - 1].1 };
+                        for &i in &alone[cuts[chunk]..cuts[chunk + 1]] {
+                            uploads[i].0.record(host_list, list, uploads[i].1.1);
+                        }
+                        windows::core::Result::Ok(())
+                    })()
+                };
+                if let Err(e) = recorded {
+                    *failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
+                }
+            });
+            if let Some(e) = failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                fail(format_args!("a part of a host state prelude did not record ({e})"));
+            }
+            // The lists that were used run in the order of their places; the
+            // last of them has the uploads kept in order, then the barriers.
+            used = places.load(Ordering::Relaxed).clamp(1, lists);
+            // SAFETY: the threads are done with them.
+            let closed = unsafe {
+                (0..used).try_for_each(|place| {
+                    let list = if place == 0 { list } else { &more[place - 1].1 };
+                    if place == used - 1 {
+                        for &i in &kept {
+                            uploads[i].0.record(self, list, uploads[i].1.1);
+                        }
+                        if !barriers.is_empty() {
+                            list.ResourceBarrier(&barriers);
+                        }
+                    }
+                    list.Close()
+                })
+            };
+            if let Err(e) = closed {
+                fail(format_args!("a host state prelude's lists did not close ({e})"));
+            }
+            PRELUDE_SPREAD[3].fetch_add(kept.len() as u64, Ordering::Relaxed);
+            let spread = PRELUDE_SPREAD[0].fetch_add(1, Ordering::Relaxed) + 1;
+            let all = PRELUDE_SPREAD[1].fetch_add(uploads.len() as u64, Ordering::Relaxed) + uploads.len() as u64;
+            let on = PRELUDE_SPREAD[2].fetch_add(used as u64, Ordering::Relaxed) + used as u64;
+            if spread % 256 == 0 {
+                tracing::info!(preludes = spread, uploads = all, lists = on, "preludes recorded by several threads, since the start");
+            }
+        }
+        let commands = std::iter::once(list).chain(more[..used - 1].iter().map(|p| &p.1))
+            .map(|l| l.cast::<ID3D12CommandList>().unwrap_or_else(|e| fail(format_args!("a recorded state prelude could not be submitted ({e})"))))
+            .collect::<Vec<_>>();
         for (upload, _) in uploads {
             let proof = upload.mark_recorded(submission);
             prepared.recorded(upload.copy.serial, proof);
         }
-        Some(commands)
+        commands
     }
 
     /// Notes what the command about to be recorded does, as a marker

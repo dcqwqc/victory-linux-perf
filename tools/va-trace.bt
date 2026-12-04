@@ -1,0 +1,28 @@
+// va-trace.bt PID: where the game's page-table update jobs (SDMA rings) come from and what they wait for.
+//  @va_ops: address-space ioctls by thread, operation (1 map, 2 unmap, 3 clear, 4 replace), delayed flag; @va_bytes likewise
+//  @va_from: the driver's side of those calls (user stack), printed while the game still runs
+//  @pt_jobs: page-table jobs by thread and kernel path; @pt_held_*: what ring's fence held them and for how long
+kprobe:amdgpu_gem_va_ioctl /pid == $1/ {
+  $op = *(uint32 *)(arg1 + 8); $fl = *(uint32 *)(arg1 + 12); $size = *(uint64 *)(arg1 + 32);
+  @va_ops[comm, $op, ($fl & 32) != 0] = count(); @va_bytes[comm, $op] = sum($size);
+  @va_from[comm, $op, ustack(7)] = count();
+}
+tracepoint:gpu_scheduler:drm_sched_job_queue {
+  @ring[args.fence_context] = str(args.name); @ring[args.fence_context + 1] = str(args.name);
+  if (pid == $1 && strncmp(str(args.name), "sdma", 4) == 0) {
+    @pt[args.fence_context, args.fence_seqno] = nsecs;
+    @pt_jobs[comm, kstack(9)] = count();
+  }
+}
+tracepoint:gpu_scheduler:drm_sched_job_unschedulable /@pt[args.fence_context, args.fence_seqno]/ {
+  $k = (args.fence_context, args.fence_seqno);
+  @pt_held_times[@ring[args.ctx]] = count(); @since[$k] = nsecs; @dep[$k] = @ring[args.ctx];
+}
+tracepoint:gpu_scheduler:drm_sched_job_run /@pt[args.fence_context, args.fence_seqno]/ {
+  $k = (args.fence_context, args.fence_seqno);
+  @pt_queue_to_run_us = hist((nsecs - @pt[$k]) / 1000); @pt_queue_to_run_us_total = sum((nsecs - @pt[$k]) / 1000);
+  if (@since[$k]) { @pt_held_us_by_last_dep[@dep[$k]] = sum((nsecs - @since[$k]) / 1000); delete(@since[$k]); delete(@dep[$k]); }
+  delete(@pt[$k]);
+}
+interval:s:100 { print(@va_from, 12); clear(@va_from); }
+END { clear(@ring); clear(@pt); clear(@since); clear(@dep); clear(@va_from); }

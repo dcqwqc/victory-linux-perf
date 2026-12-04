@@ -91,6 +91,24 @@ pub fn asked_ffx_scale() -> Option<f32> {
     scale
 }
 
+/// Why the Series S profile cannot start with this output size and
+/// FidelityFX scale, if it cannot: above 1920x1080 it holds a render of
+/// 1280x720 at most (2560x1440 only with a scale of 0.5; the scale is 2/3
+/// without the switch), and the title stops at its own check while it
+/// starts, which reads as a crash. Says what to set instead. (The check of
+/// VIctory-xmem pull request #373, delacor, for this tree's switches.)
+pub fn series_s_refusal(output: Option<(u32, u32)>, ffx_scale: Option<f32>) -> Option<String> {
+    let (w, h) = output?;
+    let rendered = (h as f32 * ffx_scale.unwrap_or(2.0 / 3.0)) as u32;
+    (h > 1080 && rendered > 720).then(|| {
+        format!(
+            "VICTORY_OUTPUT={w}x{h} renders {rendered} lines on the Series S profile, which holds 720 at most:\n\
+             the title would stop at its own check while it starts. Use VICTORY_FFX_SCALE=0.5 with it,\n\
+             VICTORY_OUTPUT=1920x1080, or CONSOLE=series-x."
+        )
+    })
+}
+
 /// `VICTORY_UPSCALER=<kind>`: 6 (the title's own) or 7 (FidelityFX).
 pub fn asked_upscaler() -> Option<u32> {
     let spec = std::env::var("VICTORY_UPSCALER").ok()?;
@@ -484,6 +502,19 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Series S at 1440p starts only with a 720-line render; what play.sh
+    /// sets and the 1080p default are let through.
+    #[test]
+    fn series_s_refuses_renders_its_pools_do_not_hold() {
+        assert!(series_s_refusal(Some((2560, 1440)), Some(0.5)).is_none());
+        assert!(series_s_refusal(Some((1920, 1080)), None).is_none());
+        assert!(series_s_refusal(Some((1920, 1080)), Some(1.0)).is_none());
+        assert!(series_s_refusal(None, None).is_none());
+        let why = series_s_refusal(Some((2560, 1440)), None).unwrap();
+        assert!(why.contains("VICTORY_FFX_SCALE=0.5") && why.contains("CONSOLE=series-x"), "{why}");
+        assert!(series_s_refusal(Some((3840, 2160)), Some(0.5)).is_some());
+    }
 
     #[test]
     fn switches_parse() {
