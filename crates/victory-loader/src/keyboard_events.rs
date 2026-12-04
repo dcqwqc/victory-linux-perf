@@ -463,7 +463,7 @@ fn retranslate_held(base: usize, in_menu: bool) {
     for key in keys {
         let Some((_, play, menu)) = map.entries.iter().find(|(k, _, _)| *k == key) else { continue };
         let actions: Vec<u32> = if in_menu { menu.iter().chain(play.iter()).copied().collect() } else { play.clone() };
-        let Some((_, new_sources)) = resolve_active_sources(base, &actions) else { continue };
+        let Some((_, new_sources)) = resolve_active_sources(base, &actions, in_menu) else { continue };
         let old_sources: Vec<(u32, bool, f32)> =
             held.iter().filter(|h| h.key == key).map(|h| (h.source, h.axis, h.value)).collect();
         let same = old_sources.len() == new_sources.len()
@@ -590,7 +590,10 @@ const CHORD_ENTRY_VTABLE: usize = 0x65b_4e00;
 /// Finds the first active action in `actions` that has pad binding record(s) (`0x3000..=0x3013`).
 /// Returns `(action_id, vec![(pad_source, is_axis, value), ...])` — 1 source for normal OR entries,
 /// or all sources in the chord for `CHORD_ENTRY_VTABLE` entries so holding the PC key holds the full chord.
-fn resolve_active_sources(base: usize, actions: &[u32]) -> Option<(u32, Vec<(u32, bool, f32)>)> {
+/// In a menu an action also counts as active with bit 3 of its state set: the save-overwrite
+/// menu and some mission menus take A and B only so (VIctory-xmem pull request #448,
+/// PoleTransformer).
+fn resolve_active_sources(base: usize, actions: &[u32], in_menu: bool) -> Option<(u32, Vec<(u32, bool, f32)>)> {
     // SAFETY (both): the title's action array and its objects, read only.
     let read32 = |at: usize| unsafe { std::ptr::read_volatile(at as *const u32) };
     let read = |at: usize| unsafe { std::ptr::read_volatile(at as *const usize) };
@@ -603,7 +606,8 @@ fn resolve_active_sources(base: usize, actions: &[u32]) -> Option<(u32, Vec<(u32
         let Some(action) = (0..count).map(|i| array + i * 0x160).find(|&a| read32(a + 0x128) == id) else {
             continue;
         };
-        if read32(action + 0x158) & 2 == 0 || read32(action + 4) == 0 || read(action + 8) == 0 {
+        let active = if in_menu { 2 | 8 } else { 2 };
+        if read32(action + 0x158) & active == 0 || read32(action + 4) == 0 || read(action + 8) == 0 {
             continue;
         }
         let entry = read(read(action + 8));
@@ -775,10 +779,10 @@ unsafe fn translate(me: &Relay, e: &Event) {
             let resolved = wheel_override
                 .as_ref()
                 .and_then(|(ids, fallback)| {
-                    resolve_active_sources(base, ids)
+                    resolve_active_sources(base, ids, in_menu)
                         .or_else(|| Some((0, vec![(*fallback, false, 1.0)])))
                 })
-                .or_else(|| resolve_active_sources(base, &actions));
+                .or_else(|| resolve_active_sources(base, &actions, in_menu));
             if let Some((id, sources)) = resolved {
                 if matches!(id, OPEN_WHEEL_ACTION | OPEN_EMOTE_WHEEL | SELECT_ITEM_WHEEL) {
                     *WHEEL_HOLD.lock().unwrap_or_else(|p| p.into_inner()) =
