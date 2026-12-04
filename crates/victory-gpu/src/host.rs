@@ -1518,6 +1518,26 @@ fn prelude_pieces(uploads: usize) -> usize {
 /// Preludes recorded by several threads, their uploads, the lists used.
 static PRELUDE_SPREAD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// `VICTORY_PARTS_ONE_CALL=1` (off by default; needs enhanced barriers): a
+/// flight's joined parts go to the queue in one call, a list that waits for
+/// everything before it between each two, instead of a call each. Upstream
+/// measured the graphics queue idle 2-8 ms a frame at the boundaries
+/// between kernel submissions; each call is one of those.
+fn parts_in_one_call() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var_os("VICTORY_PARTS_ONE_CALL").is_some_and(|v| v == "1");
+        let on = asked && crate::waits::precise();
+        if asked {
+            tracing::info!(on, "a flight's joined parts go to the queue in one call (VICTORY_PARTS_ONE_CALL; needs enhanced barriers)");
+        }
+        on
+    })
+}
+
+/// Flights sent ahead with joined parts: in a call each, and in one call.
+static PARTS_CALLS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Whether a host list's prelude is made when the list first needs one. A
 /// prelude runs the texture transitions and twin copies a list needs before
 /// it; lists that name no texture never have one, and every host list was
@@ -4658,6 +4678,32 @@ impl Host {
         }
     }
 
+    /// A closed list that waits for everything before it on the card
+    /// ([`place::wait_for_all`]), from lists of ours made once and used again
+    /// once the submission they went with has run; `None` if none could be
+    /// made. `sent`: the submission it goes with.
+    fn barrier_list(&self, sent: u64) -> Option<ID3D12CommandList> {
+        static BARRIERS: Mutex<std::collections::VecDeque<(u64, Prelude)>> = Mutex::new(std::collections::VecDeque::new());
+        let finished = FINISHED.load(Ordering::Acquire);
+        let mut pool = BARRIERS.lock().unwrap_or_else(|e| e.into_inner());
+        let (allocator, list) = match pool.front() {
+            Some(&(after, _)) if after <= finished => pool.pop_front()?.1,
+            _ => self.make_prelude()?,
+        };
+        // SAFETY: the card is through with the list (its submission finished)
+        // or it is new; recorded and closed here alone, under the pool's lock.
+        let recorded = unsafe {
+            allocator.Reset().and_then(|()| {
+                list.Reset(&allocator, None)?;
+                place::wait_for_all(self, &list);
+                list.Close()
+            })
+        };
+        let made = recorded.ok().and_then(|()| list.cast::<ID3D12CommandList>().ok());
+        pool.push_back((sent, (allocator, list)));
+        made
+    }
+
     /// An allocator and a closed list for a prelude.
     fn make_prelude(&self) -> Option<Prelude> {
         // SAFETY: plain object creation.
@@ -6470,12 +6516,40 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            // With `VICTORY_PARTS_ONE_CALL=1` the joined parts go to the queue
+            // in one call, a list that waits for everything before it between
+            // each two, so that a part sees the one before it finished, as a
+            // call boundary gives (VIctory-xmem pull request #330, Taylor
+            // Jones; written for this tree's lists).
+            let inside: Vec<usize> = cuts.iter().copied().filter(|&c| c > 0 && c < lists.len()).collect();
+            let one: Option<Vec<Option<ID3D12CommandList>>> = (!inside.is_empty() && parts_in_one_call())
+                .then(|| {
+                    let mut out = Vec::with_capacity(lists.len() + inside.len());
+                    for (i, list) in lists.iter().enumerate() {
+                        if inside.contains(&i) {
+                            out.push(Some(self.barrier_list(*submitted)?));
+                        }
+                        out.push(list.clone());
+                    }
+                    Some(out)
+                })
+                .flatten();
+            if !inside.is_empty() {
+                let n = PARTS_CALLS[usize::from(one.is_some())].fetch_add(1, Ordering::Relaxed) + 1;
+                if one.is_some() && n.is_power_of_two() {
+                    tracing::info!(n, separate = PARTS_CALLS[0].load(Ordering::Relaxed), "flights with joined parts sent in one call (VICTORY_PARTS_ONE_CALL)");
+                }
+            }
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
-                let mut from = 0;
-                for to in cuts.into_iter().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
-                    from = to;
+                if let Some(one) = &one {
+                    self.queue.ExecuteCommandLists(one);
+                } else {
+                    let mut from = 0;
+                    for to in cuts.into_iter().chain([lists.len()]) {
+                        self.queue.ExecuteCommandLists(&lists[from..to]);
+                        from = to;
+                    }
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
