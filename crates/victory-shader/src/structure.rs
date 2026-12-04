@@ -69,9 +69,12 @@ pub struct Bools {
 /// The tables below have small integer keys; SipHash dominated run time.
 type Map<K, V> = HashMap<K, V, BuildHasherDefault<Fx>>;
 
+/// Sets of the same small integer keys as [`Map`].
+type Set<T> = HashSet<T, BuildHasherDefault<Fx>>;
+
 /// FxHash's multiply-rotate step.
 #[derive(Default)]
-struct Fx(u64);
+pub(crate) struct Fx(u64);
 
 impl Hasher for Fx {
     fn finish(&self) -> u64 {
@@ -560,10 +563,10 @@ struct Lanes<'a> {
     /// Block and index of each phi value.
     phis: Map<Value, (usize, usize)>,
     /// Mask joins found wrong when resolved to a constant: atoms instead.
-    unresolved: HashSet<Value>,
+    unresolved: Set<Value>,
     /// Phi ids whose joins depend on EXEC or VALU results (including along
     /// back edges), carried across resets so their joins stay in `masks`.
-    derived_phis: HashSet<Value>,
+    derived_phis: Set<Value>,
     b: Bools,
     /// Masks derived from EXEC and VALU results.
     masks: Map<Key, Bool>,
@@ -580,7 +583,7 @@ struct Lanes<'a> {
     /// [`Atom::Phi`] joins created in the current pass, resolved in
     /// `check_joins` and exported in `finish`.
     phi_joins: Vec<PhiJoin>,
-    phi_join_ids: HashSet<Value>,
+    phi_join_ids: Set<Value>,
     /// Per block: what a lane knows on entry, over forward edges only.
     first: Vec<Bool>,
     /// Per block ending in a branch: when a lane takes it.
@@ -597,7 +600,7 @@ struct Lanes<'a> {
     runs: Vec<Vec<Bool>>,
     /// SCC values of [`Self::scc_lane`] that are set when EVERY lane's bit is (`s_cmp_eq` of
     /// two masks: "no lane differs"); the others are set when some lane's is.
-    scc_every: HashSet<Value>,
+    scc_every: Set<Value>,
     /// See [`Structured::wave_any`].
     wave_any: Vec<Option<bool>>,
 }
@@ -664,8 +667,8 @@ impl<'a> Lanes<'a> {
             incoming,
             defs,
             phis,
-            unresolved: HashSet::new(),
-            derived_phis: HashSet::new(),
+            unresolved: Set::default(),
+            derived_phis: Set::default(),
             b: Bools::new(),
             masks: Map::default(),
             other: Map::default(),
@@ -673,7 +676,7 @@ impl<'a> Lanes<'a> {
             scc_lane: Map::default(),
             joins: Vec::new(),
             phi_joins: Vec::new(),
-            phi_join_ids: HashSet::new(),
+            phi_join_ids: Set::default(),
             first: vec![Bool::FALSE; blocks.len()],
             when: vec![None; blocks.len()],
             active: HashSet::new(),
@@ -681,7 +684,7 @@ impl<'a> Lanes<'a> {
             helped: HashSet::new(),
             whole: false,
             runs: vec![Vec::new(); blocks.len()],
-            scc_every: HashSet::new(),
+            scc_every: Set::default(),
             wave_any: vec![None; blocks.len()],
         })
     }
@@ -830,7 +833,7 @@ impl<'a> Lanes<'a> {
     fn check_joins(&mut self, cond: &[Bool]) -> (Vec<Value>, Vec<Value>) {
         let mut wrong = Vec::new();
         let mut new_derived = Vec::new();
-        let mut seen_derived = HashSet::new();
+        let mut seen_derived = Set::default();
         let mut j = 0;
         let mut p = 0;
         // Checking an argument can resolve another join; it is checked too.
