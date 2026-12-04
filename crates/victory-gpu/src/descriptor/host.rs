@@ -112,6 +112,16 @@ impl Made {
         self.locks[lock].lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The locks of slots `a` and `b`, taken in one order (once if they
+    /// share one).
+    fn lock_both(&self, a: u32, b: u32) -> [Option<std::sync::MutexGuard<'_, ()>>; 2] {
+        let stripe = |index: u32| index.wrapping_mul(0x9E37_79B1) as usize >> (32 - 14);
+        let (x, y) = (stripe(a).min(stripe(b)), stripe(a).max(stripe(b)));
+        let lock = |i: usize| self.locks[i].lock().unwrap_or_else(|e| e.into_inner());
+        let first = lock(x);
+        [Some(first), (y != x).then(|| lock(y))]
+    }
+
     fn get(&self, index: u32) -> Option<u64> {
         Some(self.keys.get(index as usize)?.load(std::sync::atomic::Ordering::Acquire))
     }
@@ -3266,51 +3276,45 @@ impl HostHeap {
         if !is_texture_view(&old) || !(kin == Kin::Same || crate::resource::room_lately() && kin.kept(keep_shown())) {
             return false;
         }
-        self.stand_in_as(to, from, shown, &old)
+        self.stand_in_as(to, from, shown)
     }
 
-    /// The rest of [`HostHeap::stand_in`]: `old` is the view `from` was made
-    /// from (record `shown`). The new slot shows the very host resource
-    /// `from` holds, or nothing: a texture's current copy may be one just
-    /// made, which lists in flight must not find ([`show_new_later`]), and a
-    /// copy made here would be shown at once. Every device loss of the
-    /// tester's kind was a read of such a copy.
-    fn stand_in_as(&self, to: u32, from: u32, shown: u64, old: &View) -> bool {
+    /// The rest of [`HostHeap::stand_in`]: `from` showed record `shown`.
+    /// The new slot gets the very descriptor `from` shows, its bytes copied
+    /// under both slots' locks, and holds what `from` holds. Nothing is made:
+    /// the texture's current copy may be one just made, which lists in
+    /// flight must not find ([`show_new_later`]); every device loss of the
+    /// tester's kind was a read of such a copy. What `from` shows those lists
+    /// already read. (A copy by the host's own call is not one: vkd3d-proton's
+    /// for 64-byte descriptors faults on a shader-visible source.)
+    fn stand_in_as(&self, to: u32, from: u32, shown: u64) -> bool {
         use windows::core::Interface;
-        let not = |why: usize| {
-            STOOD_NOT[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            false
-        };
+        // The bytes are what the card reads only where descriptors live in
+        // memory the card sees: vkd3d-proton's embedded layouts on AMD, 32 or
+        // 64 bytes (the slot check reads them the same way).
+        if !matches!(self.step, 32 | 64) {
+            return false;
+        }
         let Some(held) = self.kept_in(from) else {
             return false;
         };
-        let Some(current) = current_copy(old) else {
-            return not(NO_COPY);
-        };
-        if current.texture.as_raw() != held.as_raw() {
-            return not(if crate::pool::begun_before(&current.texture).is_some() { UNSEEN } else { OTHER });
-        }
-        let _made = self.made.lock(to);
+        let _locks = self.made.lock_both(to, from);
         if self.made.get(to).unwrap_or(0) != 0 {
             return false;
         }
-        // Made anew rather than copied out of this heap: it is shader-visible,
-        // a source D3D12 does not allow, and vkd3d-proton's copy for 64-byte
-        // descriptors faults on one.
-        let Some(kept) = make_twinned(old, self.at(to), None) else {
+        if self.made.get(from).unwrap_or(0) != shown || self.kept_in(from).map(|r| r.as_raw()) != Some(held.as_raw()) {
+            STOOD_NOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return false;
-        };
-        if kept.as_ref().map(Interface::as_raw) != Some(held.as_raw()) {
-            // Replaced or let go while it was made: made in place, the slot
-            // shows that now.
-            if staged(self.sampler, 0).is_none() {
-                self.make_null(to);
-            }
-            return not(CHANGED);
         }
-        self.put(to);
+        #[cfg(feature = "diagnostics")]
+        if let Some(written) = self.written.get(to as usize) {
+            written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+        }
+        // SAFETY: two slots of this heap's CPU-mapped descriptor memory,
+        // `step` bytes each; writers of either hold its lock, held here.
+        unsafe { std::ptr::copy_nonoverlapping(self.cpu(from).ptr as *const u8, self.cpu(to).ptr as *mut u8, self.step as usize) };
         self.made.set(to, shown);
-        self.keep(to, kept);
+        self.keep(to, Some(held));
         true
     }
 
@@ -4919,26 +4923,9 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
     make_twinned(view, at, None)
 }
 
-/// Stand-ins refused ([`HostHeap::stand_in_as`]), by why: the texture had no
-/// host copy, another one than the slot held, another one lists in flight
-/// must not find, or its copy changed while the view was made.
-pub(crate) static STOOD_NOT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-const NO_COPY: usize = 0;
-const OTHER: usize = 1;
-const UNSEEN: usize = 2;
-const CHANGED: usize = 3;
-
-/// The host copy the texture of `old` has now; nothing made, no level asked.
-fn current_copy(old: &View) -> Option<std::sync::Arc<crate::resource::HostTexture>> {
-    let texture = match old {
-        View::Shader(r, _) => *r as crate::object::This,
-        View::Placed(false, resource, desc) if resource[0] != 1 => {
-            crate::resource::texture_at_made(u64::from(desc[10]) | u64::from(desc[11]) << 32, resource)?
-        }
-        _ => return None,
-    };
-    crate::resource::made_copy(texture)
-}
+/// Stand-ins not made because the slot stood in for changed under them
+/// ([`HostHeap::stand_in_as`]).
+pub(crate) static STOOD_NOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// [`make`]; `twin`: where the raw twin of a buffer view goes
 /// ([`raw_twins`]; a constant buffer's is the same view again, other views
@@ -5860,9 +5847,9 @@ mod tests {
         }
     }
 
-    /// A stand-in shows the host copy the slot it stands in for holds, and
-    /// none other: once the texture has another copy it is refused and
-    /// makes none.
+    /// A stand-in shows the host copy the slot it stands in for holds, even
+    /// once the texture has another one: the very descriptor that slot
+    /// shows, and no copy is made for it.
     #[test]
     fn a_stand_in_shows_only_what_its_slot_holds() {
         use windows::core::Interface;
@@ -5886,16 +5873,27 @@ mod tests {
         heap.keep(0, kept);
         let held = heap.kept_in(0).unwrap();
         let raw = |slot: u32| heap.kept_in(slot).map(|r| r.as_raw());
+        let bytes = |slot: u32| {
+            // SAFETY: a slot of this heap's CPU-mapped descriptor memory.
+            unsafe { std::slice::from_raw_parts(heap.cpu(slot).ptr as *const u8, heap.step as usize) }.to_vec()
+        };
 
-        assert!(heap.stand_in_as(1, 0, 1, &old));
+        assert!(heap.stand_in_as(1, 0, 1));
         assert_eq!(raw(1), Some(held.as_raw()));
+        assert_eq!(bytes(1), bytes(0));
 
         crate::resource::want_level(texture, 0);
         let more = crate::resource::host_copy(texture).unwrap();
         assert!(more.texture.as_raw() != held.as_raw());
-        assert!(!heap.stand_in_as(2, 0, 1, &old), "a stand-in on a copy its slot does not hold");
-        assert_eq!(raw(2), None);
+        assert!(heap.stand_in_as(2, 0, 1), "a stand-in once the texture has another copy");
+        assert_eq!(raw(2), Some(held.as_raw()));
+        assert_eq!(bytes(2), bytes(0));
         assert_eq!(crate::resource::made_copy(texture).unwrap().serial, more.serial, "the stand-in made a copy");
+
+        // Its slot changed under it: nothing is stood in.
+        heap.made.set(0, 7);
+        assert!(!heap.stand_in_as(3, 0, 1));
+        assert_eq!(raw(3), None);
     }
 
     /// Memory past the levels a slot's view shows is not its texture's.
