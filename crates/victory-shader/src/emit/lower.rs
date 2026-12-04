@@ -4330,10 +4330,32 @@ impl<'a> Lower<'a> {
             lo = sum;
         }
         let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
+        // With the cluster switch, a run of up to 16 dwords that the address proves to lie in one
+        // page takes one directory lookup and one handle for all its chunks.
+        let shared = count > 4 && super::cluster_guest_loads() && {
+            let (bits, residue) = self.s.m.low_bits_of(lo, 8);
+            one_guest_page(bits, residue, offset, u32::from(count))
+        };
+        let shared_view = if shared {
+            let (lo, hi) = self.address_plus(lo, hi, offset);
+            Some(self.memory_view(lo, hi, None, false, nonuniform, usize::from(count.div_ceil(4))))
+        } else {
+            None
+        };
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
-            let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let (h, byte) = self.memory_view(lo, hi, None, false, nonuniform, 1);
+            let (h, byte) = match shared_view {
+                Some((h, start)) if first == 0 => (h, start),
+                Some((h, start)) => {
+                    let c = self.cur;
+                    let add = self.s.m.i32(4 * u32::from(first));
+                    (h, self.s.m.bin(c, Bin::Add, start, add))
+                }
+                None => {
+                    let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
+                    self.memory_view(lo, hi, None, false, nonuniform, 1)
+                }
+            };
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(

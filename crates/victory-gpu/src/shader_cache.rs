@@ -157,11 +157,11 @@ fn build() -> [u8; 32] {
         }
         // Scalar guest loads with a proven uniform address (`VICTORY_UNIFORM_GUEST_LOADS=1`).
         if victory_shader::emit::uniform_guest_loads() {
-            bytes.extend_from_slice(b"VICTORY_UNIFORM_GUEST_LOADS=1");
+            bytes.extend_from_slice(b"VICTORY_UNIFORM_GUEST_LOADS=1 v2");
         }
         // Guest loads sharing a directory lookup (`VICTORY_CLUSTER_GUEST_LOADS=1`); only when on.
         if victory_shader::emit::cluster_guest_loads() {
-            bytes.extend_from_slice(b"VICTORY_CLUSTER_GUEST_LOADS=1 v2");
+            bytes.extend_from_slice(b"VICTORY_CLUSTER_GUEST_LOADS=1 v3");
         }
         bytes
     });
