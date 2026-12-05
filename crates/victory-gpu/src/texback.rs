@@ -8,7 +8,7 @@
 //! the title read those two kinds), and boats sank.
 //!
 //! For textures of the kinds in `VICTORY_TEXTURE_BACK` (comma-separated
-//! `<width>x<height>f<format>`; unset or `1`: the four water formats found by
+//! `<width>x<height>f<format>`; unset or `1`: the water formats found by
 //! the upstream trace; `0`: none), a list in which shaders write one copies it
 //! into a read-back buffer of ours when it closes, and once the list has run
 //! the texels are tiled into the texture's title memory in the console's
@@ -40,7 +40,9 @@ fn kinds() -> &'static [(u64, u32, u32)] {
     }
     static KINDS: OnceLock<Vec<(u64, u32, u32)>> = OnceLock::new();
     KINDS.get_or_init(|| {
-        const DEFAULT: &str = "256x256f41,256x256f16,64x64f16,128x128f36";
+        // Water flow (R8G8_UNORM): the title reads the GPU-written map on the CPU.
+        // ReVIctory 001123e3, carried by Valhalla a6798ed.
+        const DEFAULT: &str = "256x256f41,256x256f16,64x64f16,128x128f36,64x64f50";
         let list = match std::env::var("VICTORY_TEXTURE_BACK").as_deref() {
             Ok("1") | Err(_) => DEFAULT.to_owned(),
             Ok(spec) => spec.to_owned(),
